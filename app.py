@@ -1,1212 +1,1569 @@
 #!/usr/bin/env python3
-import os
-import time
-import threading
-import requests
-import hashlib
-import json
-import re
-import subprocess
-import csv
-from flask import Flask, render_template, request, jsonify, send_file
-from datetime import datetime
-from urllib.parse import urlparse, unquote
-from dotenv import load_dotenv
+"""
+File Downloader - a small, self-hosted *shared* download pool.
 
-# Load environment variables
+Everything that anybody downloads is visible to (and deletable by) every user
+of the instance. That is intentional. What this module does protect against:
+
+* SSRF - direct downloads can only reach public IP addresses (checked at
+  connect time, so redirects and DNS rebinding are covered as well).
+* Remote code execution through the Werkzeug debugger (debug mode is off,
+  the app is served by gunicorn in Docker).
+* Stored XSS - the frontend never builds HTML from server data and a strict
+  Content-Security-Policy is sent.
+* DNS rebinding / CSRF - Host header allow-list, Origin check and JSON-only
+  state-changing endpoints.
+* Path traversal - every file that is served or deleted must live inside
+  DOWNLOAD_FOLDER.
+* Resource exhaustion - limits on concurrent downloads, active jobs, file
+  size and free disk space.
+* Optional shared password (HTTP basic auth) for instances reachable from
+  outside your machine.
+
+IMPORTANT: job state lives in this process' memory. Run exactly ONE worker
+process (threads are fine), e.g. ``gunicorn -w 1 --threads 8 app:app``.
+"""
+from __future__ import annotations
+
+import csv
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+import traceback
+import unicodedata
+from base64 import b64decode
+from collections import deque
+from datetime import datetime, timezone
+from urllib.parse import unquote, urlsplit, urlunsplit
+
+import requests
+from dotenv import load_dotenv
+from flask import Flask, jsonify, render_template, request, send_file
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+from urllib3.util.connection import create_connection
+from werkzeug.exceptions import HTTPException
+from werkzeug.http import parse_options_header
+from werkzeug.middleware.proxy_fix import ProxyFix
+
 load_dotenv()
 
-app = Flask(__name__)
 
+# --------------------------------------------------------------------------- #
 # Configuration
-DOWNLOAD_FOLDER = 'downloads'
+# --------------------------------------------------------------------------- #
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        value = int(os.getenv(name, str(default)).strip())
+    except ValueError:
+        value = default
+    return max(minimum, value)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+MB = 1024 * 1024
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOAD_FOLDER = os.path.realpath(os.getenv('DOWNLOAD_FOLDER') or os.path.join(BASE_DIR, 'downloads'))
 INDEX_FILE = os.path.join(DOWNLOAD_FOLDER, 'index.json')
 LOG_FILE = os.path.join(DOWNLOAD_FOLDER, 'log.csv')
-CHUNK_SIZE = 8192  # 8KB chunks for downloading large files
-REAL_DEBRID_API_KEY = os.getenv('REAL_DEBRID_API_KEY')
+
+_PLACEHOLDER_KEYS = {'', 'your_real_debrid_api_key_here', 'your_api_key_here'}
+_rd_key = (os.getenv('REAL_DEBRID_API_KEY') or '').strip()
+REAL_DEBRID_API_KEY = '' if _rd_key in _PLACEHOLDER_KEYS else _rd_key
 REAL_DEBRID_BASE_URL = 'https://api.real-debrid.com/rest/1.0'
 
-# Ensure download directory exists
-os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
+# Optional shared password. Empty = no authentication (fine for localhost only).
+ACCESS_USERNAME = os.getenv('ACCESS_USERNAME', 'downloader')
+ACCESS_PASSWORD = os.getenv('ACCESS_PASSWORD', '')
 
-# Store download status and file information
-downloads = {}
-download_lock = threading.Lock()
-log_lock = threading.Lock()
+# Host names the app may be reached under (protects against DNS rebinding).
+# Use "*" to disable the check (not recommended).
+ALLOWED_HOSTS = {
+    h.strip().lower().strip('[]')
+    for h in os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1,::1').split(',')
+    if h.strip()
+}
+# Number of reverse proxies in front of the app whose X-Forwarded-* headers
+# should be trusted. 0 = trust none (client IP = socket peer).
+TRUST_PROXY_COUNT = _env_int('TRUST_PROXY_COUNT', 0)
+# Allow direct downloads from private LAN ranges (10/8, 192.168/16, ...).
+# Loopback, link-local (cloud metadata) and other special ranges stay blocked.
+ALLOW_PRIVATE_DESTINATIONS = _env_bool('ALLOW_PRIVATE_DESTINATIONS', False)
+
+MAX_CONCURRENT_DOWNLOADS = _env_int('MAX_CONCURRENT_DOWNLOADS', 3, 1)
+MAX_ACTIVE_JOBS = _env_int('MAX_ACTIVE_JOBS', 25, 1)
+MAX_FILE_SIZE = _env_int('MAX_FILE_SIZE_MB', 20480) * MB          # 0 = unlimited
+MIN_FREE_DISK = _env_int('MIN_FREE_DISK_MB', 1024) * MB
+YTDLP_MAX_PLAYLIST_ITEMS = _env_int('YTDLP_MAX_PLAYLIST_ITEMS', 20, 1)
+YTDLP_TIMEOUT = _env_int('YTDLP_TIMEOUT_MINUTES', 180, 1) * 60
+
+DIRECT_MAX_RETRIES = 10
+CHUNK_SIZE = 256 * 1024
+MAX_URL_LENGTH = 4096
+MAX_MAGNET_LENGTH = 16384
+USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) FileDownloader/2.0'
+
+# Hosts handed to yt-dlp instead of being downloaded directly.
+YTDLP_HOSTS = {
+    'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
+    'youtu.be', 'www.youtube-nocookie.com',
+    'vimeo.com', 'www.vimeo.com', 'player.vimeo.com',
+    'stream.cz', 'www.stream.cz',
+}
+
+JOB_ID_RE = re.compile(r'^[a-f0-9]{12,32}$')
+TORRENT_ID_RE = re.compile(r'^[A-Za-z0-9]{1,64}$')
+ACTIVE_STATUSES = {'pending', 'queued', 'downloading', 'processing'}
 
 
-def log_download_start(download_type, url, download_id, client_ip, additional_data=None):
-    """Log download start to CSV file"""
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+class DownloadError(Exception):
+    """Fatal, user-visible download failure."""
+
+
+class RetryableError(Exception):
+    """Transient failure; the download should be retried/resumed."""
+
+
+class Cancelled(Exception):
+    """The job was deleted while running."""
+
+
+class BlockedDestinationError(Exception):
+    """Destination address is not allowed (SSRF protection).
+
+    Deliberately NOT an OSError subclass so urllib3/requests let it propagate
+    unchanged instead of turning it into a retryable ConnectionError.
+    """
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def new_job_id() -> str:
+    return secrets.token_hex(8)
+
+
+def truncate(text, limit: int = 500) -> str:
+    text = str(text) if text is not None else ''
+    return text if len(text) <= limit else text[: limit - 1] + '…'
+
+
+def is_within(path: str, root: str = DOWNLOAD_FOLDER) -> bool:
     try:
-        with log_lock:
-            # Check if log file exists and create header if needed
-            file_exists = os.path.exists(LOG_FILE)
-
-            with open(LOG_FILE, 'a', newline='', encoding='utf-8') as csvfile:
-                fieldnames = ['timestamp', 'ip', 'type', 'url', 'download_id', 'filename', 'user_agent',
-                              'additional_data']
-                writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-
-                # Write header if file is new
-                if not file_exists:
-                    writer.writeheader()
-
-                # Prepare log entry
-                log_entry = {
-                    'timestamp': datetime.now().isoformat(),
-                    'ip': client_ip,
-                    'type': download_type,
-                    'url': url,
-                    'download_id': download_id,
-                    'filename': '',  # Will be updated when filename is determined
-                    'user_agent': request.headers.get('User-Agent', '') if request else '',
-                    'additional_data': json.dumps(additional_data) if additional_data else ''
-                }
-
-                writer.writerow(log_entry)
-
-    except Exception as e:
-        print(f"Error logging download start: {e}")
-
-
-def get_client_ip():
-    """Get the real client IP address, accounting for proxies"""
-    # Check for common proxy headers
-    if 'X-Forwarded-For' in request.headers:
-        # X-Forwarded-For can contain multiple IPs, use the first one
-        return request.headers['X-Forwarded-For'].split(',')[0].strip()
-    elif 'X-Real-IP' in request.headers:
-        return request.headers['X-Real-IP']
-    elif 'CF-Connecting-IP' in request.headers:  # Cloudflare
-        return request.headers['CF-Connecting-IP']
-    else:
-        return request.remote_addr
-
-
-def is_youtube_url(url):
-    """Check if URL is from YouTube"""
-    youtube_patterns = [
-        r'(?:https?://)?(?:www\.)?youtube\.com/watch\?v=[\w-]+',
-        r'(?:https?://)?(?:www\.)?youtu\.be/[\w-]+',
-        r'(?:https?://)?(?:www\.)?youtube\.com/playlist\?list=[\w-]+',
-        r'(?:https?://)?(?:www\.)?youtube\.com/c/[\w-]+',
-        r'(?:https?://)?(?:www\.)?youtube\.com/channel/[\w-]+',
-        r'(?:https?://)?(?:www\.)?youtube\.com/@[\w-]+',
-        r'(?:https?://)?(?:www\.)?stream\.cz/[\w-]+',  # add support for streamCZ
-        r'(?:https?://)?(?:www\.)?vimeo\.com/[\w-]+',  # add support for Vimeo
-    ]
-
-    for pattern in youtube_patterns:
-        if re.match(pattern, url, re.IGNORECASE):
-            return True
-    return False
-
-
-def check_yt_dlp_installed():
-    """Check if yt-dlp is installed and accessible"""
-    try:
-        result = subprocess.run(['yt-dlp', '--version'],
-                                capture_output=True, text=True, timeout=10)
-        return result.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+        real = os.path.realpath(path)
+        return os.path.commonpath([real, root]) == root and real != root
+    except (ValueError, TypeError):
         return False
 
 
-def save_downloads_index():
-    """Save downloads dictionary to index file"""
+def safe_filename(name, fallback: str = 'download.bin', max_bytes: int = 200) -> str:
+    """Turn an untrusted name into a harmless single path component."""
+    name = unicodedata.normalize('NFC', str(name or ''))
+    name = name.replace('\\', '/').rsplit('/', 1)[-1]
+    name = ''.join(ch for ch in name if ch.isprintable() and ch not in '<>:"|?*')
+    name = re.sub(r'\s+', ' ', name).strip(' .')
+    if not name:
+        return fallback
+    if len(name.encode('utf-8')) > max_bytes:
+        stem, ext = os.path.splitext(name)
+        ext = ext[:16]
+        stem = stem.encode('utf-8')[: max_bytes - len(ext.encode('utf-8'))]
+        name = (stem.decode('utf-8', 'ignore').rstrip(' .') or 'download') + ext
+    return name
+
+
+def filename_from_url(url: str) -> str:
     try:
-        with download_lock:
-            # Create serializable version of downloads (without manager objects)
-            serializable_downloads = {}
-            for download_id, info in downloads.items():
-                manager = info['manager']
-                serializable_downloads[download_id] = {
-                    'id': download_id,
-                    'url': info['url'],
-                    'filename': info['filename'],
-                    'status': manager.status,
-                    'progress': manager.progress,
-                    'error': manager.error,
-                    'start_time': info['start_time'],
-                    'type': info.get('type', 'direct'),
-                    'file_size': getattr(manager, 'file_size', 0),
-                    'downloaded_size': getattr(manager, 'downloaded_size', 0),
-                    'filepath': getattr(manager, 'filepath', ''),
-                    # Magnet-specific fields
-                    'torrent_id': getattr(manager, 'torrent_id', None),
-                    'download_links': getattr(manager, 'download_links', []),
-                    'files': getattr(manager, 'files', []),
-                    # YouTube-specific fields
-                    'youtube_files': getattr(manager, 'youtube_files', []),
-                    'video_title': getattr(manager, 'video_title', ''),
-                    'video_duration': getattr(manager, 'video_duration', ''),
-                }
-
-            with open(INDEX_FILE, 'w') as f:
-                json.dump(serializable_downloads, f, indent=2, default=str)
-
-    except Exception as e:
-        print(f"Error saving downloads index: {e}")
+        return os.path.basename(unquote(urlsplit(url).path))
+    except ValueError:
+        return ''
 
 
-def load_downloads_index():
-    """Load downloads dictionary from index file"""
-    global downloads
-
-    if not os.path.exists(INDEX_FILE):
-        return
-
+def redact_url(url: str) -> str:
+    """Remove user:password@ from a URL before logging it."""
     try:
-        with open(INDEX_FILE, 'r') as f:
-            saved_downloads = json.load(f)
-
-        with download_lock:
-            for download_id, info in saved_downloads.items():
-                # Recreate manager objects based on type and status
-                if info.get('type') == 'magnet':
-                    manager = MagnetDownloadManager(info['url'], download_id)
-                    manager.torrent_id = info.get('torrent_id')
-                    manager.download_links = info.get('download_links', [])
-                    manager.files = info.get('files', [])
-                elif info.get('type') == 'youtube':
-                    manager = YouTubeDownloadManager(info['url'], download_id)
-                    manager.youtube_files = info.get('youtube_files', [])
-                    manager.video_title = info.get('video_title', '')
-                    manager.video_duration = info.get('video_duration', '')
-                else:
-                    manager = DownloadManager(info['url'], download_id)
-                    manager.file_size = info.get('file_size', 0)
-                    manager.downloaded_size = info.get('downloaded_size', 0)
-
-                # Restore manager state
-                manager.status = info['status']
-                manager.progress = info['progress']
-                manager.error = info.get('error')
-                manager.filename = info['filename']
-                if info.get('filepath'):
-                    manager.filepath = info['filepath']
-
-                # Restore start time
-                try:
-                    manager.start_time = datetime.fromisoformat(info['start_time'])
-                except:
-                    manager.start_time = datetime.now()
-
-                downloads[download_id] = {
-                    'id': download_id,
-                    'url': info['url'],
-                    'filename': info['filename'],
-                    'status': manager.status,
-                    'progress': manager.progress,
-                    'start_time': info['start_time'],
-                    'manager': manager,
-                    'type': info.get('type', 'direct')
-                }
-
-                # Resume incomplete downloads automatically
-                if manager.status in ['downloading', 'processing', 'pending']:
-                    print(f"Resuming {info['type']} download: {info['filename']}")
-                    if info.get('type') == 'magnet':
-                        thread = threading.Thread(target=manager.process_magnet)
-                    elif info.get('type') == 'youtube':
-                        thread = threading.Thread(target=manager.download_youtube)
-                    else:
-                        thread = threading.Thread(target=manager.download)
-                    thread.daemon = True
-                    thread.start()
-
-        print(f"Loaded {len(saved_downloads)} downloads from index")
-
-    except Exception as e:
-        print(f"Error loading downloads index: {e}")
+        parts = urlsplit(url)
+    except ValueError:
+        return '<invalid url>'
+    if parts.username is None and parts.password is None:
+        return url
+    host = parts.hostname or ''
+    if ':' in host:
+        host = f'[{host}]'
+    if parts.port:
+        host = f'{host}:{parts.port}'
+    return urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
 
 
-class RealDebridManager:
-    def __init__(self, api_key):
-        self.api_key = api_key
-        self.headers = {'Authorization': f'Bearer {api_key}'}
+def csv_safe(value) -> str:
+    """Neutralise spreadsheet formula injection in the CSV log."""
+    text = '' if value is None else str(value)
+    text = text.replace('\r', ' ').replace('\n', ' ')
+    if text[:1] in ('=', '+', '-', '@', '\t'):
+        text = "'" + text
+    return text
 
-    def check_availability(self, magnet_link):
-        """Check if torrent is available on Real-Debrid"""
+
+def format_speed(bytes_per_second) -> str:
+    speed = float(bytes_per_second or 0)
+    for unit in ('B/s', 'KB/s', 'MB/s', 'GB/s'):
+        if speed < 1024 or unit == 'GB/s':
+            return f'{speed:.1f} {unit}'
+        speed /= 1024
+    return '0 B/s'
+
+
+def format_duration(seconds) -> str:
+    seconds = int(seconds)
+    if seconds < 60:
+        return f'{seconds}s'
+    if seconds < 3600:
+        return f'{seconds // 60}m {seconds % 60}s'
+    if seconds < 86400:
+        return f'{seconds // 3600}h {(seconds % 3600) // 60}m'
+    return f'{seconds // 86400}d {(seconds % 86400) // 3600}h'
+
+
+def disk_free() -> int:
+    try:
+        return shutil.disk_usage(DOWNLOAD_FOLDER).free
+    except OSError:
+        return 0
+
+
+def ensure_disk_space(needed: int = 0) -> None:
+    if disk_free() - max(needed, 0) < MIN_FREE_DISK:
+        raise DownloadError('Not enough free disk space on the server')
+
+
+def parse_content_range(value):
+    """'bytes 100-199/1000' -> (100, 199, 1000); 'bytes */1000' -> (None, None, 1000)."""
+    match = re.match(r'^\s*bytes\s+(?:(\d+)-(\d+)|\*)/(\d+|\*)\s*$', value or '', re.I)
+    if not match:
+        return None, None, None
+    start = int(match.group(1)) if match.group(1) else None
+    end = int(match.group(2)) if match.group(2) else None
+    total = int(match.group(3)) if match.group(3) != '*' else None
+    return start, end, total
+
+
+def subprocess_env() -> dict:
+    """Environment for child processes, without our secrets."""
+    env = dict(os.environ)
+    for key in ('REAL_DEBRID_API_KEY', 'ACCESS_PASSWORD'):
+        env.pop(key, None)
+    return env
+
+
+# --------------------------------------------------------------------------- #
+# SSRF-safe HTTP session
+# --------------------------------------------------------------------------- #
+def ip_allowed(ip: ipaddress._BaseAddress) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        return False
+    if ip.is_global:
+        return True
+    # RFC1918 / ULA, only if explicitly allowed. Everything else stays blocked.
+    if ALLOW_PRIVATE_DESTINATIONS and ip.is_private:
+        return True
+    return False
+
+
+def resolve_destination(host: str, port: int) -> list:
+    """Resolve host and return [(family, ip)], refusing any non-public address."""
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    results = []
+    for family, _, _, _, sockaddr in infos:
+        ip_text = sockaddr[0].split('%', 1)[0]
+        if not ip_allowed(ipaddress.ip_address(ip_text)):
+            raise BlockedDestinationError(
+                f'Downloads from {host} are not allowed (it resolves to a private or reserved address)')
+        if (family, ip_text) not in results:
+            results.append((family, ip_text))
+    if not results:
+        raise socket.gaierror(f'No addresses found for {host}')
+    return results
+
+
+class _SafeConnectionMixin:
+    """Validate the destination IP right before connecting, and connect to that
+    exact IP (TLS still verifies the certificate against the host name)."""
+
+    def _new_conn(self):
         try:
-            response = requests.post(
-                f'{REAL_DEBRID_BASE_URL}/torrents/instantAvailability',
-                headers=self.headers,
-                data={'hash': self._extract_hash_from_magnet(magnet_link)}
-            )
-            response.raise_for_status()
-            result = response.json()
-            # If result is not empty, torrent is cached
-            return len(result) > 0
-        except:
-            # If check fails, proceed anyway
-            return None
-
-    def _extract_hash_from_magnet(self, magnet_link):
-        """Extract info hash from magnet link"""
-        import re
-        match = re.search(r'btih:([a-fA-F0-9]+)', magnet_link)
-        return match.group(1).lower() if match else None
-
-    def add_magnet(self, magnet_link):
-        """Add magnet link to Real-Debrid"""
-        response = requests.post(
-            f'{REAL_DEBRID_BASE_URL}/torrents/addMagnet',
-            headers=self.headers,
-            data={'magnet': magnet_link}
-        )
-        response.raise_for_status()
-        return response.json()
-
-    def get_torrent_info(self, torrent_id):
-        """Get information about a torrent"""
-        response = requests.get(
-            f'{REAL_DEBRID_BASE_URL}/torrents/info/{torrent_id}',
-            headers=self.headers
-        )
-        response.raise_for_status()
-        return response.json()
-
-    def select_files(self, torrent_id, file_ids='all'):
-        """Select files from torrent to download"""
-        response = requests.post(
-            f'{REAL_DEBRID_BASE_URL}/torrents/selectFiles/{torrent_id}',
-            headers=self.headers,
-            data={'files': file_ids}
-        )
-        response.raise_for_status()
-
-    def unrestrict_link(self, link):
-        """Unrestrict a download link"""
-        response = requests.post(
-            f'{REAL_DEBRID_BASE_URL}/unrestrict/link',
-            headers=self.headers,
-            data={'link': link}
-        )
-        response.raise_for_status()
-        return response.json()
+            addresses = resolve_destination(self._dns_host, self.port)
+        except socket.gaierror as exc:
+            raise NewConnectionError(self, f'Failed to resolve {self._dns_host}: {exc}') from exc
+        last_error = None
+        for _family, ip_text in addresses:
+            try:
+                return create_connection(
+                    (ip_text, self.port), self.timeout,
+                    source_address=self.source_address,
+                    socket_options=self.socket_options,
+                )
+            except socket.timeout as exc:
+                last_error = ConnectTimeoutError(self, f'Connection to {self.host} timed out')
+                last_error.__cause__ = exc
+            except OSError as exc:
+                last_error = NewConnectionError(self, f'Failed to establish a new connection: {exc}')
+                last_error.__cause__ = exc
+        raise last_error
 
 
-class YouTubeDownloadManager:
-    def __init__(self, url, download_id):
+class SafeHTTPConnection(_SafeConnectionMixin, HTTPConnection):
+    pass
+
+
+class SafeHTTPSConnection(_SafeConnectionMixin, HTTPSConnection):
+    pass
+
+
+class SafeHTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = SafeHTTPConnection
+
+
+class SafeHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = SafeHTTPSConnection
+
+
+class SafeAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            'http': SafeHTTPConnectionPool,
+            'https': SafeHTTPSConnectionPool,
+        }
+
+    def proxy_manager_for(self, *args, **kwargs):
+        raise BlockedDestinationError('Proxies are not supported for direct downloads')
+
+
+def make_safe_session() -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False          # no env proxies / .netrc credentials
+    session.max_redirects = 10
+    adapter = SafeAdapter(max_retries=0)
+    session.mount('http://', adapter)
+    session.mount('https://', adapter)
+    return session
+
+
+def validate_http_url(url: str):
+    if len(url) > MAX_URL_LENGTH:
+        raise ValueError('URL is too long')
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise ValueError('URL contains control characters')
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # raises ValueError for invalid ports
+    except ValueError:
+        raise ValueError('Invalid URL') from None
+    if parts.scheme.lower() not in ('http', 'https') or not parts.hostname:
+        raise ValueError('Invalid URL. Must start with http:// or https://')
+    return parts
+
+
+# --------------------------------------------------------------------------- #
+# Job registry and persistence
+# --------------------------------------------------------------------------- #
+jobs: dict = {}
+jobs_lock = threading.Lock()      # never call save_index() while holding this
+index_lock = threading.Lock()
+log_lock = threading.Lock()
+download_slots = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
+
+
+class TooBusy(Exception):
+    pass
+
+
+def save_index() -> None:
+    """Atomically write all jobs to index.json."""
+    try:
+        with index_lock:
+            with jobs_lock:
+                snapshot = {job_id: job.to_record() for job_id, job in jobs.items()}
+            tmp = f'{INDEX_FILE}.tmp'
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                json.dump(snapshot, fh, indent=2)
+            os.replace(tmp, INDEX_FILE)
+    except Exception as exc:  # never let bookkeeping kill a download
+        print(f'Error saving downloads index: {exc}')
+
+
+LOG_FIELDS = ['timestamp', 'ip', 'type', 'url', 'download_id', 'filename', 'user_agent', 'additional_data']
+
+
+def log_job_start(job, client_ip: str, user_agent: str, extra=None) -> None:
+    try:
+        with log_lock:
+            new_file = not os.path.exists(LOG_FILE)
+            with open(LOG_FILE, 'a', newline='', encoding='utf-8') as fh:
+                writer = csv.DictWriter(fh, fieldnames=LOG_FIELDS)
+                if new_file:
+                    writer.writeheader()
+                writer.writerow({
+                    'timestamp': csv_safe(now_iso()),
+                    'ip': csv_safe(client_ip),
+                    'type': csv_safe(job.type),
+                    'url': csv_safe(redact_url(job.url)),
+                    'download_id': csv_safe(job.id),
+                    'filename': csv_safe(job.filename),
+                    'user_agent': csv_safe(truncate(user_agent, 300)),
+                    'additional_data': csv_safe(json.dumps(extra) if extra else ''),
+                })
+    except Exception as exc:
+        print(f'Error writing download log: {exc}')
+
+
+# --------------------------------------------------------------------------- #
+# Jobs
+# --------------------------------------------------------------------------- #
+class Job:
+    type = 'base'
+
+    def __init__(self, job_id: str, url: str):
+        self.id = job_id
         self.url = url
-        self.download_id = download_id
-        self.filename = f"youtube_{download_id}"
+        self.filename = ''
         self.status = 'pending'
         self.progress = 0
+        self.message = ''
         self.error = None
-        self.start_time = datetime.now()
+        self.created = now_iso()
+        self.cancel_event = threading.Event()
+        self._last_save = 0.0
+
+    # -- paths ---------------------------------------------------------------
+    @property
+    def job_dir(self) -> str:
+        return os.path.join(DOWNLOAD_FOLDER, self.id)
+
+    # -- serialisation ---------------------------------------------------------
+    def to_record(self) -> dict:
+        return {
+            'id': self.id, 'type': self.type, 'url': self.url,
+            'filename': self.filename, 'status': self.status,
+            'progress': self.progress, 'message': self.message,
+            'error': self.error, 'start_time': self.created,
+        }
+
+    def load_record(self, rec: dict) -> None:
+        self.filename = str(rec.get('filename') or self.filename)
+        self.status = str(rec.get('status') or 'failed')
+        self.progress = int(rec.get('progress') or 0)
+        self.message = str(rec.get('message') or '')
+        self.error = rec.get('error')
+        self.created = str(rec.get('start_time') or rec.get('created') or now_iso())
+
+    def public(self) -> dict:
+        return {
+            'id': self.id, 'type': self.type, 'filename': self.filename,
+            'status': self.status, 'progress': self.progress,
+            'message': self.message, 'error': self.error,
+            'start_time': self.created,
+        }
+
+    # -- lifecycle ---------------------------------------------------------------
+    def checkpoint(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if force or now - self._last_save > 5:
+            self._last_save = now
+            save_index()
+
+    def start(self) -> None:
+        threading.Thread(target=self._thread_main, name=f'job-{self.id}', daemon=True).start()
+
+    def _thread_main(self) -> None:
+        try:
+            self.run()
+        except Cancelled:
+            self.status = 'cancelled'
+        except (DownloadError, BlockedDestinationError) as exc:
+            self.fail(str(exc))
+        except Exception as exc:
+            traceback.print_exc()
+            self.fail(f'Unexpected error: {exc}')
+        finally:
+            if self.cancel_event.is_set():
+                self.delete_files()   # clean up anything written after deletion
+            else:
+                self.checkpoint(force=True)
+
+    def run(self) -> None:
+        raise NotImplementedError
+
+    def fail(self, message: str) -> None:
+        self.status = 'failed'
+        self.error = truncate(message)
+        self.message = ''
+        self.on_failure()
+
+    def on_failure(self) -> None:
+        pass
+
+    def check_cancel(self) -> None:
+        if self.cancel_event.is_set():
+            raise Cancelled()
+
+    def abort(self) -> None:
+        """Hook to interrupt blocking work after cancel_event is set."""
+
+    def sleep(self, seconds: float) -> None:
+        if self.cancel_event.wait(seconds):
+            raise Cancelled()
+
+    def acquire_slot(self) -> None:
+        if download_slots.acquire(blocking=False):
+            return
+        self.status = 'queued'
+        self.message = 'Waiting for a free download slot…'
+        self.checkpoint(force=True)
+        while not download_slots.acquire(timeout=1):
+            self.check_cancel()
+
+    def legacy_paths(self) -> list:
+        return []
+
+    def delete_files(self) -> None:
+        if os.path.isdir(self.job_dir) and is_within(self.job_dir):
+            shutil.rmtree(self.job_dir, ignore_errors=True)
+        for path in self.legacy_paths():
+            if path and is_within(path) and os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError as exc:
+                    print(f'Failed to delete {path}: {exc}')
+
+
+class DirectJob(Job):
+    type = 'direct'
+
+    def __init__(self, job_id: str, url: str):
+        super().__init__(job_id, url)
+        self.filename = safe_filename(filename_from_url(url), fallback=f'download_{job_id}.bin')
+        self.filepath = None
+        self.file_size = 0
+        self.downloaded_size = 0
+        self._response = None
+
+    def abort(self) -> None:
+        """Interrupt a blocking read from another thread (used on delete)."""
+        resp = self._response
+        if resp is None:
+            return
+        try:
+            conn = getattr(resp.raw, 'connection', None)
+            sock = getattr(conn, 'sock', None)
+            if sock is not None:
+                sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def to_record(self) -> dict:
+        rec = super().to_record()
+        rec.update(filepath=self.filepath, file_size=self.file_size, downloaded_size=self.downloaded_size)
+        return rec
+
+    def load_record(self, rec: dict) -> None:
+        super().load_record(rec)
+        path = rec.get('filepath')
+        self.filepath = os.path.realpath(path) if path and is_within(path) else None
+        self.file_size = int(rec.get('file_size') or 0)
+        self.downloaded_size = int(rec.get('downloaded_size') or 0)
+
+    def public(self) -> dict:
+        data = super().public()
+        data.update(file_size=self.file_size, downloaded_size=self.downloaded_size)
+        return data
+
+    def legacy_paths(self) -> list:
+        return [self.filepath]
+
+    def on_failure(self) -> None:
+        # A failed download can't be resumed from the UI; free the disk space.
+        self.delete_files()
+        self.filepath = None
+
+    # -- download --------------------------------------------------------------
+    def run(self) -> None:
+        self.acquire_slot()
+        try:
+            self._download()
+        finally:
+            download_slots.release()
+
+    def _download(self) -> None:
+        self.status = 'downloading'
+        self.message = 'Connecting…'
+        self.error = None
+        self.checkpoint(force=True)
+        os.makedirs(self.job_dir, exist_ok=True)
+
+        failures = 0
+        session = make_safe_session()
+        try:
+            while True:
+                self.check_cancel()
+                try:
+                    self._attempt(session)
+                    break
+                except (RetryableError, requests.ConnectionError, requests.Timeout,
+                        requests.exceptions.ChunkedEncodingError) as exc:
+                    failures += 1
+                    if failures > DIRECT_MAX_RETRIES:
+                        raise DownloadError(f'Giving up after {DIRECT_MAX_RETRIES} retries: {truncate(exc, 200)}')
+                    delay = min(60, 5 * failures)
+                    self.message = f'Connection problem, retry {failures}/{DIRECT_MAX_RETRIES} in {delay}s'
+                    self.checkpoint(force=True)
+                    self.sleep(delay)
+                except requests.exceptions.TooManyRedirects:
+                    raise DownloadError('Too many redirects')
+                except requests.exceptions.InvalidSchema:
+                    raise DownloadError('The server redirected to an unsupported URL scheme')
+                except requests.RequestException as exc:
+                    raise DownloadError(f'Request failed: {truncate(exc, 200)}')
+        finally:
+            session.close()
+
+        self.status = 'completed'
+        self.progress = 100
+        self.message = ''
+        self.error = None
+
+    def _existing_bytes(self) -> int:
+        if self.filepath and os.path.isfile(self.filepath):
+            return os.path.getsize(self.filepath)
+        return 0
+
+    def _discard_partial(self) -> None:
+        if self.filepath and os.path.isfile(self.filepath):
+            os.remove(self.filepath)
+        self.downloaded_size = 0
+
+    def _choose_filename(self, response) -> None:
+        name = ''
+        disposition = response.headers.get('Content-Disposition')
+        if disposition:
+            _, options = parse_options_header(disposition)
+            name = options.get('filename') or ''
+        if not name:
+            name = filename_from_url(response.url) or filename_from_url(self.url)
+        self.filename = safe_filename(name, fallback=f'download_{self.id}.bin')
+        self.filepath = os.path.join(self.job_dir, self.filename)
+
+    def _attempt(self, session: requests.Session) -> None:
+        existing = self._existing_bytes()
+        headers = {'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity'}
+        if existing:
+            headers['Range'] = f'bytes={existing}-'
+
+        with session.get(self.url, headers=headers, stream=True, timeout=(15, 60)) as resp:
+            self._response = resp
+            try:
+                self._receive(resp, existing)
+            finally:
+                self._response = None
+
+    def _receive(self, resp, existing: int) -> None:
+        status = resp.status_code
+        if status == 416 and existing:
+            _, _, total = parse_content_range(resp.headers.get('Content-Range'))
+            if total is not None and total == existing:
+                self.file_size = self.downloaded_size = existing
+                return
+            self._discard_partial()
+            raise RetryableError('Server rejected resume request, restarting')
+        if status == 429 or status >= 500:
+            raise RetryableError(f'Server responded with HTTP {status}')
+        if status >= 400:
+            raise DownloadError(f'Server responded with HTTP {status}')
+
+        encoded = resp.headers.get('Content-Encoding', 'identity').lower() not in ('', 'identity')
+        if status == 206 and existing:
+            start, _, total = parse_content_range(resp.headers.get('Content-Range'))
+            if start != existing:
+                self._discard_partial()
+                raise RetryableError('Server sent an unexpected byte range, restarting')
+            mode = 'ab'
+        else:
+            if existing:
+                print(f'[{self.id}] server does not support resume, restarting')
+                self._discard_partial()
+                existing = 0
+            if not self.filepath or not os.path.exists(self.filepath):
+                self._choose_filename(resp)
+            length = resp.headers.get('Content-Length', '')
+            total = int(length) if length.isdigit() and not encoded else None
+            mode = 'wb'
+
+        if total and MAX_FILE_SIZE and total > MAX_FILE_SIZE:
+            raise DownloadError(f'File is larger than the {MAX_FILE_SIZE // MB} MB limit')
+        if total:
+            ensure_disk_space(total - existing)
+        else:
+            ensure_disk_space()
+
+        self.file_size = total or 0
+        self.downloaded_size = existing
+        self.message = ''
+        last_disk_check = existing
+
+        with open(self.filepath, mode) as fh:
+            for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
+                if self.cancel_event.is_set():
+                    raise Cancelled()
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                self.downloaded_size += len(chunk)
+                if MAX_FILE_SIZE and self.downloaded_size > MAX_FILE_SIZE:
+                    raise DownloadError(f'File is larger than the {MAX_FILE_SIZE // MB} MB limit')
+                if self.downloaded_size - last_disk_check > 256 * MB:
+                    last_disk_check = self.downloaded_size
+                    ensure_disk_space()
+                if self.file_size:
+                    self.progress = min(99, int(self.downloaded_size * 100 / self.file_size))
+                self.checkpoint()
+
+        if self.file_size and self.downloaded_size < self.file_size:
+            raise RetryableError('Connection closed before the download finished')
+        if not self.file_size:
+            self.file_size = self.downloaded_size
+
+
+class YouTubeJob(Job):
+    type = 'youtube'
+
+    VIDEO_FORMAT = ('bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/'
+                    'bv*[height<=1080]+ba/b[height<=1080]/b')
+    OUTPUT_TEMPLATE = '%(title).150B [%(id)s].%(ext)s'
+    VIDEO_EXTS = {'mp4', 'webm', 'mkv', 'mov', 'm4v', 'flv', 'avi'}
+    SKIP_RE = re.compile(r'(\.part|\.ytdl|\.temp|\.tmp)$|\.part-Frag|\.f\d+\.[^.]+$|\.temp\.', re.I)
+
+    def __init__(self, job_id: str, url: str):
+        super().__init__(job_id, url)
+        self.filename = url
         self.youtube_files = []
         self.video_title = ''
         self.video_duration = ''
-        self.filepath = None
+        self._timed_out = False
 
-    def download_youtube(self):
-        """Download YouTube video in both MP4 and MP3 formats"""
+    def to_record(self) -> dict:
+        rec = super().to_record()
+        rec.update(youtube_files=self.youtube_files, video_title=self.video_title,
+                   video_duration=self.video_duration)
+        return rec
+
+    def load_record(self, rec: dict) -> None:
+        super().load_record(rec)
+        self.video_title = str(rec.get('video_title') or '')
+        self.video_duration = str(rec.get('video_duration') or '')
+        files = []
+        for item in rec.get('youtube_files') or []:
+            path = item.get('filepath') if isinstance(item, dict) else None
+            if path and is_within(path):
+                files.append({
+                    'type': item.get('type', 'video'), 'format': str(item.get('format', '')),
+                    'filepath': os.path.realpath(path),
+                    'filename': safe_filename(item.get('filename'), os.path.basename(path)),
+                    'size': int(item.get('size') or 0),
+                })
+        self.youtube_files = files
+
+    def public(self) -> dict:
+        data = super().public()
+        data.update(
+            video_title=self.video_title, video_duration=self.video_duration,
+            youtube_files=[
+                {'index': i, 'type': f['type'], 'format': f['format'],
+                 'filename': f['filename'], 'size': f['size']}
+                for i, f in enumerate(self.youtube_files)
+            ],
+        )
+        return data
+
+    def legacy_paths(self) -> list:
+        return [f['filepath'] for f in self.youtube_files]
+
+    def run(self) -> None:
+        if not ytdlp_available():
+            raise DownloadError('yt-dlp is not installed on the server')
+        self.acquire_slot()
         try:
-            self.status = 'processing'
-            self.error = "Getting video information..."
-            save_downloads_index()
+            self._download()
+        finally:
+            download_slots.release()
 
-            # First, get video information
-            info_cmd = [
-                'yt-dlp',
-                '--print', '%(title)s',
-                '--print', '%(duration_string)s',
-                '--print', '%(id)s',
-                self.url
-            ]
+    def _common_args(self) -> list:
+        args = [
+            '--ignore-config',           # never load a config file (could contain --exec)
+            '--no-playlist',             # watch?v=X&list=Y -> just the video
+            '--playlist-items', f'1:{YTDLP_MAX_PLAYLIST_ITEMS}',
+            '--newline', '--progress',
+            '--progress-template',
+            'download:[dlprogress]%(progress.downloaded_bytes)s/%(progress.total_bytes)s/'
+            '%(progress.total_bytes_estimate)s',
+            '--print', 'after_move:[dltitle]%(playlist_title,title)s',
+            '--print', 'after_move:[dlduration]%(duration_string)s',
+            '--socket-timeout', '30', '--retries', '10', '--fragment-retries', '10',
+            '--no-mtime',
+        ]
+        if MAX_FILE_SIZE:
+            args += ['--max-filesize', str(MAX_FILE_SIZE)]
+        return args
 
-            result = subprocess.run(info_cmd, capture_output=True, text=True, timeout=60)
-
-            if result.returncode != 0:
-                raise Exception(f"Failed to get video info: {result.stderr}")
-
-            lines = result.stdout.strip().split('\n')
-            if len(lines) >= 3:
-                self.video_title = lines[0]
-                self.video_duration = lines[1]
-                video_id = lines[2]
-                # Clean filename for filesystem
-                clean_title = "".join(c for c in self.video_title if c.isalnum() or c in (' ', '-', '_')).rstrip()
-                self.filename = f"{clean_title} ({video_id})"
-
-            save_downloads_index()
-
-            mp4_success = False
-            mp3_success = False
-            download_errors = []
-
-            # Download MP4 (video)
-            self.error = "Downloading MP4..."
-            self.progress = 25
-            save_downloads_index()
-
-            try:
-                mp4_filename = f"{self.download_id}_video.%(ext)s"
-                mp4_filepath = os.path.join(DOWNLOAD_FOLDER, mp4_filename)
-
-                # Try different video format selectors for better compatibility
-                mp4_cmd = [
-                    'yt-dlp',
-                    '-f', 'best[height<=1080][ext=mp4]/best[height<=720][ext=mp4]/best[ext=mp4]/best',
-                    '-o', mp4_filepath,
-                    '--no-playlist',
-                    '--merge-output-format', 'mp4',
-                    self.url
-                ]
-
-                print(f"Running MP4 command: {' '.join(mp4_cmd)}")
-                mp4_process = subprocess.run(mp4_cmd, capture_output=True, text=True, timeout=1800)
-
-                print(f"MP4 return code: {mp4_process.returncode}")
-                if mp4_process.stdout:
-                    print(f"MP4 stdout: {mp4_process.stdout}")
-                if mp4_process.stderr:
-                    print(f"MP4 stderr: {mp4_process.stderr}")
-
-                if mp4_process.returncode == 0:
-                    # Find the actual downloaded file
-                    mp4_actual_path = None
-                    for file in os.listdir(DOWNLOAD_FOLDER):
-                        if file.startswith(f"{self.download_id}_video."):
-                            mp4_actual_path = os.path.join(DOWNLOAD_FOLDER, file)
-                            break
-
-                    if mp4_actual_path and os.path.exists(mp4_actual_path):
-                        self.youtube_files.append({
-                            'type': 'video',
-                            'format': 'MP4',
-                            'filepath': mp4_actual_path,
-                            'filename': f"{clean_title}.mp4",
-                            'size': os.path.getsize(mp4_actual_path)
-                        })
-                        mp4_success = True
-                        print(f"MP4 download successful: {mp4_actual_path}")
-                    else:
-                        download_errors.append("MP4 file not found after download")
-                else:
-                    download_errors.append(
-                        f"MP4 download failed with return code {mp4_process.returncode}: {mp4_process.stderr}")
-
-            except subprocess.TimeoutExpired:
-                download_errors.append("MP4 download timed out")
-            except Exception as e:
-                download_errors.append(f"MP4 download error: {str(e)}")
-
-            # Update progress
-            self.progress = 50
-            save_downloads_index()
-
-            # Download MP3 (audio only)
-            self.error = "Downloading MP3..."
-            self.progress = 75
-            save_downloads_index()
-
-            try:
-                mp3_filename = f"{self.download_id}_audio.%(ext)s"
-                mp3_filepath = os.path.join(DOWNLOAD_FOLDER, mp3_filename)
-
-                mp3_cmd = [
-                    'yt-dlp',
-                    '-f', 'bestaudio/best',
-                    '--extract-audio',
-                    '--audio-format', 'mp3',
-                    '--audio-quality', '192K',
-                    '-o', mp3_filepath,
-                    '--no-playlist',
-                    self.url
-                ]
-
-                print(f"Running MP3 command: {' '.join(mp3_cmd)}")
-                mp3_process = subprocess.run(mp3_cmd, capture_output=True, text=True, timeout=1800)
-
-                print(f"MP3 return code: {mp3_process.returncode}")
-                if mp3_process.stdout:
-                    print(f"MP3 stdout: {mp3_process.stdout}")
-                if mp3_process.stderr:
-                    print(f"MP3 stderr: {mp3_process.stderr}")
-
-                if mp3_process.returncode == 0:
-                    # Find the actual downloaded file
-                    mp3_actual_path = None
-                    for file in os.listdir(DOWNLOAD_FOLDER):
-                        if file.startswith(f"{self.download_id}_audio.") and file.endswith('.mp3'):
-                            mp3_actual_path = os.path.join(DOWNLOAD_FOLDER, file)
-                            break
-
-                    if mp3_actual_path and os.path.exists(mp3_actual_path):
-                        self.youtube_files.append({
-                            'type': 'audio',
-                            'format': 'MP3',
-                            'filepath': mp3_actual_path,
-                            'filename': f"{clean_title}.mp3",
-                            'size': os.path.getsize(mp3_actual_path)
-                        })
-                        mp3_success = True
-                        print(f"MP3 download successful: {mp3_actual_path}")
-                    else:
-                        download_errors.append("MP3 file not found after download")
-                else:
-                    download_errors.append(
-                        f"MP3 download failed with return code {mp3_process.returncode}: {mp3_process.stderr}")
-
-            except subprocess.TimeoutExpired:
-                download_errors.append("MP3 download timed out")
-            except Exception as e:
-                download_errors.append(f"MP3 download error: {str(e)}")
-
-            # Determine final status
-            if mp4_success and mp3_success:
-                self.status = 'completed'
-                self.progress = 100
-                self.error = None
-            elif mp4_success or mp3_success:
-                self.status = 'completed'
-                self.progress = 100
-                self.error = f"Partial success. Errors: {'; '.join(download_errors)}"
-            else:
-                raise Exception(f"Both downloads failed. Errors: {'; '.join(download_errors)}")
-
-            save_downloads_index()
-
-        except subprocess.TimeoutExpired:
-            self.status = 'failed'
-            self.error = "Download timed out (30 minutes)"
-            save_downloads_index()
-        except Exception as e:
-            self.status = 'failed'
-            self.error = str(e)
-            save_downloads_index()
-
-
-class MagnetDownloadManager:
-    def __init__(self, magnet_link, download_id):
-        self.magnet_link = magnet_link
-        self.download_id = download_id
-        self.filename = f"magnet_{download_id}"
-        self.status = 'pending'
+    def _download(self) -> None:
+        self.status = 'processing'
         self.progress = 0
         self.error = None
-        self.start_time = datetime.now()
-        self.torrent_id = None
+        self.youtube_files = []
+        self.message = 'Downloading video…'
+        self.checkpoint(force=True)
+        ensure_disk_space()
+
+        video_dir = os.path.join(self.job_dir, 'video')
+        audio_dir = os.path.join(self.job_dir, 'audio')
+        problems = []
+
+        rc, errs = self._run_ytdlp(
+            ['-f', self.VIDEO_FORMAT, '--merge-output-format', 'mp4'], video_dir, 0, 50)
+        video_files = self._collect(video_dir, 'video')
+        if rc != 0 or not video_files:
+            problems.append('Video: ' + ('; '.join(errs) or f'yt-dlp exited with code {rc}'))
+
+        self.message = 'Downloading audio…'
+        self.checkpoint(force=True)
+        rc, errs = self._run_ytdlp(
+            ['-f', 'ba/b', '-x', '--audio-format', 'mp3', '--audio-quality', '192K'], audio_dir, 50, 50)
+        audio_files = self._collect(audio_dir, 'audio')
+        if rc != 0 or not audio_files:
+            problems.append('Audio: ' + ('; '.join(errs) or f'yt-dlp exited with code {rc}'))
+
+        self.youtube_files = video_files + audio_files
+        if not self.youtube_files:
+            hint = ' (the file may exceed MAX_FILE_SIZE_MB)' if MAX_FILE_SIZE else ''
+            raise DownloadError('Download failed. ' + ' | '.join(problems) + hint)
+
+        if not self.video_title:
+            self.video_title = os.path.splitext(self.youtube_files[0]['filename'])[0]
+        self.filename = self.video_title
+        self.status = 'completed'
+        self.progress = 100
+        self.message = ('Partially completed. ' + ' | '.join(problems)) if problems else ''
+        self.message = truncate(self.message)
+
+    def _run_ytdlp(self, args: list, out_dir: str, base: int, span: int):
+        os.makedirs(out_dir, exist_ok=True)
+        cmd = ['yt-dlp', *self._common_args(), *args, '-P', out_dir, '-o', self.OUTPUT_TEMPLATE, '--', self.url]
+        self._timed_out = False
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            text=True, encoding='utf-8', errors='replace', bufsize=1,
+            start_new_session=True, cwd=out_dir, env=subprocess_env(),
+        )
+        threading.Thread(target=self._watch_process, args=(proc,), daemon=True).start()
+        errors = deque(maxlen=3)
+        for raw in proc.stdout:
+            line = raw.rstrip('\r\n')
+            if line.startswith('[dlprogress]'):
+                self._parse_progress(line[len('[dlprogress]'):], base, span)
+            elif line.startswith('[dltitle]'):
+                title = line[len('[dltitle]'):].strip()
+                if title and title != 'NA' and not self.video_title:
+                    self.video_title = truncate(title, 300)
+                    self.filename = self.video_title
+            elif line.startswith('[dlduration]'):
+                duration = line[len('[dlduration]'):].strip()
+                if duration and duration != 'NA' and not self.video_duration:
+                    self.video_duration = truncate(duration, 32)
+            else:
+                if line.startswith('ERROR:'):
+                    errors.append(truncate(line[6:].strip(), 300))
+                if line:
+                    print(f'[yt-dlp {self.id}] {line}')
+        rc = proc.wait()
+        self.check_cancel()
+        if self._timed_out:
+            errors.append(f'timed out after {YTDLP_TIMEOUT // 60} minutes')
+        return rc, list(errors)
+
+    def _watch_process(self, proc: subprocess.Popen) -> None:
+        deadline = time.monotonic() + YTDLP_TIMEOUT
+        while proc.poll() is None:
+            cancelled = self.cancel_event.wait(1)
+            if cancelled or time.monotonic() > deadline:
+                self._timed_out = not cancelled
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)   # also kills ffmpeg children
+                except (ProcessLookupError, PermissionError):
+                    pass
+                return
+
+    def _parse_progress(self, text: str, base: int, span: int) -> None:
+        parts = text.split('/')
+        try:
+            done = float(parts[0])
+            total = next((float(p) for p in parts[1:] if p not in ('NA', 'None', '')), 0.0)
+        except (ValueError, IndexError):
+            return
+        if total > 0:
+            self.progress = base + min(span, int(span * done / total))
+            self.checkpoint()
+
+    def _collect(self, directory: str, kind: str) -> list:
+        if not os.path.isdir(directory):
+            return []
+        found = []
+        for name in os.listdir(directory):
+            path = os.path.join(directory, name)
+            if not os.path.isfile(path) or self.SKIP_RE.search(name):
+                continue
+            ext = os.path.splitext(name)[1].lstrip('.').lower()
+            if (kind == 'audio' and ext != 'mp3') or (kind == 'video' and ext not in self.VIDEO_EXTS):
+                continue
+            found.append((os.path.getmtime(path), {
+                'type': kind, 'format': ext.upper(), 'filepath': os.path.realpath(path),
+                'filename': safe_filename(name), 'size': os.path.getsize(path),
+            }))
+        found.sort(key=lambda item: item[0])       # --no-mtime => download order
+        return [item for _, item in found]
+
+
+class RealDebridClient:
+    def __init__(self, api_key: str):
+        self.session = requests.Session()
+        self.session.headers.update({'Authorization': f'Bearer {api_key}', 'User-Agent': USER_AGENT})
+
+    def _request(self, method: str, path: str, **kwargs):
+        resp = self.session.request(method, f'{REAL_DEBRID_BASE_URL}{path}', timeout=30, **kwargs)
+        resp.raise_for_status()
+        return resp
+
+    def add_magnet(self, magnet: str) -> dict:
+        return self._request('POST', '/torrents/addMagnet', data={'magnet': magnet}).json()
+
+    def torrent_info(self, torrent_id: str) -> dict:
+        if not TORRENT_ID_RE.match(torrent_id or ''):
+            raise DownloadError('Invalid Real-Debrid torrent id')
+        return self._request('GET', f'/torrents/info/{torrent_id}').json()
+
+    def select_files(self, torrent_id: str, file_ids: str = 'all') -> None:
+        if not TORRENT_ID_RE.match(torrent_id or ''):
+            raise DownloadError('Invalid Real-Debrid torrent id')
+        self._request('POST', f'/torrents/selectFiles/{torrent_id}', data={'files': file_ids})
+
+    def unrestrict_link(self, link: str) -> dict:
+        return self._request('POST', '/unrestrict/link', data={'link': link}).json()
+
+    def list_torrents(self, limit: int = 100) -> list:
+        return self._request('GET', '/torrents', params={'limit': limit}).json()
+
+
+def rd_error_text(exc: requests.HTTPError) -> str:
+    resp = exc.response
+    if resp is None:
+        return truncate(exc, 200)
+    detail = ''
+    try:
+        detail = resp.json().get('error', '')
+    except Exception:
+        pass
+    return f'HTTP {resp.status_code}' + (f' ({truncate(detail, 100)})' if detail else '')
+
+
+def extract_btih(magnet: str):
+    match = re.search(r'xt=urn:btih:([a-zA-Z0-9]{32,40})', magnet or '')
+    return match.group(1).lower() if match else None
+
+
+class MagnetJob(Job):
+    type = 'magnet'
+    PROGRESS_STATES = {'queued', 'downloading', 'compressing', 'uploading', 'magnet_conversion'}
+
+    def __init__(self, job_id: str, magnet: str, torrent_id=None):
+        super().__init__(job_id, magnet)
+        self.filename = f'magnet_{job_id}'
+        self.torrent_id = torrent_id
         self.download_links = []
         self.files = []
-        self.rd_manager = RealDebridManager(REAL_DEBRID_API_KEY)
-        self.filepath = None
+        self._selected = False
 
-    def process_magnet(self):
-        """Process magnet link through Real-Debrid"""
-        try:
-            self.status = 'processing'
-            save_downloads_index()  # Save state change
+    def to_record(self) -> dict:
+        rec = super().to_record()
+        rec.update(torrent_id=self.torrent_id, download_links=self.download_links, files=self.files)
+        return rec
 
-            # Add magnet to Real-Debrid (skip if torrent_id already exists - resuming)
-            if not self.torrent_id:
-                result = self.rd_manager.add_magnet(self.magnet_link)
-                self.torrent_id = result['id']
-                save_downloads_index()  # Save torrent_id
+    def load_record(self, rec: dict) -> None:
+        super().load_record(rec)
+        tid = rec.get('torrent_id')
+        self.torrent_id = str(tid) if tid and TORRENT_ID_RE.match(str(tid)) else None
+        self.download_links = [l for l in (rec.get('download_links') or []) if isinstance(l, dict)]
+        self.files = rec.get('files') or []
 
-            # Check status indefinitely - no timeout for long downloads
-            check_count = 0
-            while True:
-                try:
-                    torrent_info = self.rd_manager.get_torrent_info(self.torrent_id)
-                    check_count += 1
+    def public(self) -> dict:
+        data = super().public()
+        data.update(download_links=self.download_links, files_count=len(self.download_links))
+        return data
 
-                    # Update status message based on torrent status
-                    torrent_status = torrent_info.get('status', 'unknown')
-
-                    if torrent_status == 'downloaded':
-                        # Select all files if not already done
-                        if not torrent_info.get('links'):
-                            self.rd_manager.select_files(self.torrent_id)
-                            # Wait a bit for the selection to take effect
-                            time.sleep(2)
-                            # Get updated torrent info with links
-                            torrent_info = self.rd_manager.get_torrent_info(self.torrent_id)
-
-                        self.files = torrent_info.get('files', [])
-
-                        # Extract filename from torrent
-                        if self.files:
-                            self.filename = torrent_info.get('filename', f"magnet_{self.download_id}")
-
-                        # Get unrestricted links
-                        links = torrent_info.get('links', [])
-                        if links:
-                            self.download_links = []  # Clear existing links
-                            for link in links:
-                                try:
-                                    unrestricted = self.rd_manager.unrestrict_link(link)
-                                    self.download_links.append({
-                                        'filename': unrestricted.get('filename', 'unknown'),
-                                        'download': unrestricted.get('download'),
-                                        'filesize': unrestricted.get('filesize', 0)
-                                    })
-                                except Exception as e:
-                                    print(f"Failed to unrestrict link {link}: {e}")
-                                    continue
-
-                            self.status = 'ready'
-                            self.progress = 100
-                            save_downloads_index()  # Save completion
-                            break
-                        else:
-                            self.error = "Torrent downloaded but no links available yet - waiting..."
-
-                    elif torrent_status in ['magnet_error', 'error', 'virus']:
-                        raise Exception(f"Torrent error: {torrent_status}")
-                    elif torrent_status == 'dead':
-                        # Check if it's really dead or just slow
-                        seeders = torrent_info.get('seeders', 0)
-                        if seeders == 0 and check_count > 12:  # No seeders after 1 minute
-                            raise Exception(f"Torrent appears to be dead (no seeders)")
-                        else:
-                            self.error = f"Status: {torrent_status} - Seeders: {seeders} - Waiting for seeders..."
-                    elif torrent_status == 'waiting_files_selection':
-                        # Auto-select all files and wait for confirmation
-                        self.error = f"Selecting files automatically..."
-                        try:
-                            self.rd_manager.select_files(self.torrent_id)
-                            self.error = f"Files selected - waiting for processing to continue..."
-                        except Exception as e:
-                            self.error = f"Failed to select files: {e}"
-                            # Continue waiting, might resolve itself
-                    elif torrent_status in ['queued', 'downloading', 'compressing']:
-                        # Update progress based on download progress if available
-                        progress = torrent_info.get('progress', 0)
-                        self.progress = int(progress)
-
-                        # Add detailed status info
-                        seeders = torrent_info.get('seeders', 0)
-                        speed = torrent_info.get('speed', 0)
-                        size = torrent_info.get('bytes', 0)
-                        downloaded = torrent_info.get('bytes_done', 0)
-
-                        # Format speed
-                        speed_str = self._format_speed(speed)
-
-                        # Calculate ETA if speed > 0
-                        eta_str = ""
-                        if speed > 0 and size > downloaded:
-                            eta_seconds = (size - downloaded) / speed
-                            eta_str = f" - ETA: {self._format_time(eta_seconds)}"
-
-                        self.error = f"Status: {torrent_status} - Progress: {progress}% - Seeders: {seeders} - Speed: {speed_str}{eta_str}"
-
-                        # Save progress periodically
-                        if check_count % 5 == 0:  # Save every 5 checks
-                            save_downloads_index()
-                    else:
-                        # Unknown status, continue waiting
-                        self.error = f"Status: {torrent_status} - Check #{check_count} - Waiting..."
-
-                    # Wait before next check - longer intervals for long downloads
-                    if check_count < 12:  # First minute: check every 5 seconds
-                        time.sleep(5)
-                    elif check_count < 60:  # First 5 minutes: check every 10 seconds
-                        time.sleep(10)
-                    else:  # After 5 minutes: check every 30 seconds
-                        time.sleep(30)
-
-                except requests.exceptions.RequestException as e:
-                    # API error - wait and retry
-                    self.error = f"API Error (will retry): {str(e)}"
-                    time.sleep(60)  # Wait 1 minute before retrying on API errors
-                    continue
-
-        except Exception as e:
-            self.status = 'failed'
-            self.error = str(e)
-            save_downloads_index()  # Save failure state
-
-    def _format_speed(self, bytes_per_second):
-        """Format speed in human readable format"""
-        if bytes_per_second == 0:
-            return "0 B/s"
-
-        units = ['B/s', 'KB/s', 'MB/s', 'GB/s']
-        unit_index = 0
-        speed = float(bytes_per_second)
-
-        while speed >= 1024 and unit_index < len(units) - 1:
-            speed /= 1024
-            unit_index += 1
-
-        return f"{speed:.1f} {units[unit_index]}"
-
-    def _format_time(self, seconds):
-        """Format time in human readable format"""
-        if seconds < 60:
-            return f"{int(seconds)}s"
-        elif seconds < 3600:
-            return f"{int(seconds // 60)}m {int(seconds % 60)}s"
-        elif seconds < 86400:
-            hours = int(seconds // 3600)
-            minutes = int((seconds % 3600) // 60)
-            return f"{hours}h {minutes}m"
-        else:
-            days = int(seconds // 86400)
-            hours = int((seconds % 86400) // 3600)
-            return f"{days}d {hours}h"
-
-
-class DownloadManager:
-    def __init__(self, url, download_id):
-        self.url = url
-        self.download_id = download_id
-        self.filename = self._get_filename_from_url(url)
-        self.filepath = os.path.join(DOWNLOAD_FOLDER, f"{download_id}_{self.filename}")
-        self.status = 'pending'
-        self.progress = 0
+    def run(self) -> None:
+        client = RealDebridClient(REAL_DEBRID_API_KEY)
+        self.status = 'processing'
         self.error = None
-        self.start_time = datetime.now()
-        self.file_size = 0
-        self.downloaded_size = 0
+        self.checkpoint(force=True)
 
-    def _get_filename_from_url(self, url):
-        """Extract filename from URL or generate one"""
-        parsed = urlparse(url)
-        filename = os.path.basename(unquote(parsed.path))
-        if not filename or '.' not in filename:
-            # Generate filename from URL hash
-            filename = f"download_{hashlib.md5(url.encode()).hexdigest()[:8]}.bin"
-        return filename
+        if not self.torrent_id:
+            self.message = 'Sending magnet to Real-Debrid…'
+            try:
+                result = client.add_magnet(self.url)
+            except requests.HTTPError as exc:
+                raise DownloadError(f'Real-Debrid refused the magnet: {rd_error_text(exc)}')
+            except requests.RequestException as exc:
+                raise DownloadError(f'Could not reach Real-Debrid: {truncate(exc, 200)}')
+            torrent_id = str(result.get('id', ''))
+            if not TORRENT_ID_RE.match(torrent_id):
+                raise DownloadError('Unexpected response from Real-Debrid')
+            self.torrent_id = torrent_id
+            self.checkpoint(force=True)
 
-    def download(self):
-        """Download file in chunks with progress tracking"""
+        checks = 0
+        api_failures = 0
+        unrestrict_failures = 0
+        while True:
+            self.check_cancel()
+            try:
+                info = client.torrent_info(self.torrent_id)
+                api_failures = 0
+            except requests.HTTPError as exc:
+                code = exc.response.status_code if exc.response is not None else 0
+                if code in (401, 403):
+                    raise DownloadError(f'Real-Debrid rejected the request: {rd_error_text(exc)}')
+                if code == 404:
+                    raise DownloadError('The torrent no longer exists on Real-Debrid')
+                api_failures += 1
+                self._api_backoff(api_failures, rd_error_text(exc))
+                continue
+            except requests.RequestException as exc:
+                api_failures += 1
+                self._api_backoff(api_failures, truncate(exc, 150))
+                continue
+
+            checks += 1
+            state = str(info.get('status', 'unknown'))
+            if info.get('filename'):
+                self.filename = safe_filename(info['filename'], self.filename)
+
+            if state == 'downloaded':
+                links = info.get('links') or []
+                if not links and not self._selected:
+                    self._select(client)
+                elif links:
+                    self.files = info.get('files') or []
+                    self.download_links = self._unrestrict_all(client, links)
+                    if self.download_links:
+                        self.status = 'ready'
+                        self.progress = 100
+                        self.message = ''
+                        return
+                    unrestrict_failures += 1
+                    if unrestrict_failures >= 10:
+                        raise DownloadError('Real-Debrid did not return any usable download links')
+                    self.message = 'Could not get download links yet, retrying…'
+                else:
+                    self.message = 'Torrent downloaded, waiting for links…'
+            elif state in ('magnet_error', 'error', 'virus'):
+                raise DownloadError(f'Real-Debrid reported: {state}')
+            elif state == 'dead':
+                seeders = info.get('seeders', 0)
+                if not seeders and checks > 12:
+                    raise DownloadError('Torrent appears to be dead (no seeders)')
+                self.message = f'Status: dead - Seeders: {seeders} - waiting…'
+            elif state == 'waiting_files_selection':
+                self._select(client)
+            elif state in self.PROGRESS_STATES:
+                self._update_progress(state, info)
+            else:
+                self.message = f'Status: {truncate(state, 40)} - check #{checks}'
+
+            self.checkpoint(force=checks % 5 == 0)
+            self.sleep(5 if checks < 12 else 10 if checks < 60 else 30)
+
+    def _api_backoff(self, failures: int, detail: str) -> None:
+        if failures > 60:
+            raise DownloadError(f'Real-Debrid API keeps failing: {detail}')
+        self.message = f'Real-Debrid API error (will retry): {detail}'
+        self.sleep(60)
+
+    def _select(self, client: RealDebridClient) -> None:
+        self.message = 'Selecting files…'
         try:
-            self.status = 'downloading'
-            save_downloads_index()  # Save state change
+            client.select_files(self.torrent_id)
+            self._selected = True
+            self.message = 'Files selected, waiting for Real-Debrid…'
+        except requests.RequestException as exc:
+            self.message = f'Failed to select files (will retry): {truncate(exc, 150)}'
 
-            # Check if file already exists and get its size for resuming
-            resume_header = {}
-            if os.path.exists(self.filepath):
-                self.downloaded_size = os.path.getsize(self.filepath)
-                resume_header['Range'] = f'bytes={self.downloaded_size}-'
-                print(f"Resuming download from byte {self.downloaded_size}")
+    def _update_progress(self, state: str, info: dict) -> None:
+        try:
+            progress = float(info.get('progress') or 0)
+        except (TypeError, ValueError):
+            progress = 0.0
+        self.progress = max(0, min(99, int(progress)))
+        speed = float(info.get('speed') or 0)
+        size = float(info.get('bytes') or 0)
+        done = size * progress / 100
+        eta = f' - ETA: {format_duration((size - done) / speed)}' if speed > 0 and size > done else ''
+        self.message = (f'Status: {state} - Progress: {progress:.1f}% - Seeders: {info.get("seeders", 0)}'
+                        f' - Speed: {format_speed(speed)}{eta}')
 
-            # Try to establish connection with retries
-            max_attempts = 120  # 10 minutes max (5 seconds between attempts)
-            response = None
-
-            for attempt in range(max_attempts):
-                try:
-                    response = requests.get(self.url, stream=True, timeout=30, headers=resume_header)
-
-                    # Handle partial content response
-                    if response.status_code == 206:  # Partial content
-                        print("Server supports resume - continuing download")
-                    elif response.status_code == 200 and resume_header:
-                        # Server doesn't support resume, start over
-                        print("Server doesn't support resume - starting over")
-                        self.downloaded_size = 0
-                        if os.path.exists(self.filepath):
-                            os.remove(self.filepath)
-
-                    response.raise_for_status()
-                    break
-                except requests.exceptions.ConnectionError as e:
-                    self.error = f"Connection attempt {attempt + 1}/{max_attempts} failed"
-                    if attempt == max_attempts - 1:
-                        raise
-                    time.sleep(5)
-                except requests.exceptions.Timeout:
-                    self.error = f"Timeout attempt {attempt + 1}/{max_attempts}"
-                    if attempt == max_attempts - 1:
-                        raise
-                    time.sleep(5)
-
-            if not response:
-                raise Exception("Failed to connect after all attempts")
-
-            # Get file size if available
-            content_length = response.headers.get('content-length')
-            if content_length:
-                if response.status_code == 206:
-                    # For partial content, add the range to existing downloaded size
-                    content_range = response.headers.get('content-range', '')
-                    if '/' in content_range:
-                        self.file_size = int(content_length)
-
-            self.error = None  # Clear any connection attempt messages
-
-            # Download with timeout handling
-            last_progress_time = time.time()
-            stall_timeout = 300  # 5 minutes without progress
-            save_counter = 0
-
-            # Open file in append mode if resuming, write mode if starting fresh
-            mode = 'ab' if self.downloaded_size > 0 else 'wb'
-
-            with open(self.filepath, mode) as f:
-                for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
-                    if chunk:
-                        f.write(chunk)
-                        self.downloaded_size += len(chunk)
-                        if self.file_size > 0:
-                            self.progress = int((self.downloaded_size / self.file_size) * 100)
-
-                        # Reset stall timer on progress
-                        last_progress_time = time.time()
-
-                        # Save progress periodically
-                        save_counter += 1
-                        if save_counter % 1000 == 0:  # Save every 1000 chunks
-                            save_downloads_index()
-                    else:
-                        # Check for stalled download
-                        if time.time() - last_progress_time > stall_timeout:
-                            raise Exception("Download stalled - no progress for 5 minutes")
-
-            self.status = 'completed'
-            self.progress = 100
-            save_downloads_index()  # Save completion
-
-        except requests.exceptions.RequestException as e:
-            self.status = 'failed'
-            self.error = str(e)
-            save_downloads_index()
-            # Don't clean up partial file - allow resume
-        except Exception as e:
-            self.status = 'failed'
-            self.error = f"Unexpected error: {str(e)}"
-            save_downloads_index()
-            # Don't clean up partial file - allow resume
+    def _unrestrict_all(self, client: RealDebridClient, links: list) -> list:
+        results = []
+        for link in links:
+            self.check_cancel()
+            try:
+                data = client.unrestrict_link(link)
+            except requests.RequestException as exc:
+                print(f'[{self.id}] failed to unrestrict a link: {exc}')
+                continue
+            download = str(data.get('download') or '')
+            if not download.startswith('https://'):
+                continue
+            try:
+                size = int(data.get('filesize') or 0)
+            except (TypeError, ValueError):
+                size = 0
+            results.append({'filename': safe_filename(data.get('filename'), 'file'),
+                             'download': download, 'filesize': size})
+        return results
 
 
-def start_download(url):
-    """Start a new download in a separate thread"""
-    download_id = hashlib.md5(f"{url}{time.time()}".encode()).hexdigest()[:12]
-    client_ip = get_client_ip()
-
-    # Check if it's a YouTube URL
-    if is_youtube_url(url):
-        return start_youtube_download(url)
-
-    with download_lock:
-        manager = DownloadManager(url, download_id)
-        downloads[download_id] = {
-            'id': download_id,
-            'url': url,
-            'filename': manager.filename,
-            'status': manager.status,
-            'progress': manager.progress,
-            'start_time': manager.start_time.isoformat(),
-            'manager': manager,
-            'type': 'direct'
-        }
-
-    # Log download start
-    additional_data = {
-        'file_size': getattr(manager, 'file_size', 0),
-        'parsed_domain': urlparse(url).netloc
-    }
-    log_download_start('direct', url, download_id, client_ip, additional_data)
-
-    save_downloads_index()  # Save new download
-
-    # Start download in background thread
-    thread = threading.Thread(target=manager.download)
-    thread.daemon = True
-    thread.start()
-
-    return download_id
+JOB_TYPES = {'direct': DirectJob, 'youtube': YouTubeJob, 'magnet': MagnetJob}
 
 
-def start_youtube_download(url):
-    """Start processing a YouTube URL"""
-    if not check_yt_dlp_installed():
-        raise Exception("yt-dlp is not installed. Please install it with: pip install yt-dlp")
+def load_index() -> None:
+    """Load jobs from index.json and resume unfinished ones."""
+    if not os.path.exists(INDEX_FILE):
+        return
+    try:
+        with open(INDEX_FILE, 'r', encoding='utf-8') as fh:
+            saved = json.load(fh)
+    except Exception as exc:
+        print(f'Error loading downloads index: {exc}')
+        return
+    if not isinstance(saved, dict):
+        return
 
-    download_id = hashlib.md5(f"{url}{time.time()}".encode()).hexdigest()[:12]
-    client_ip = get_client_ip()
+    to_resume = []
+    for job_id, rec in saved.items():
+        try:
+            if not isinstance(rec, dict) or not JOB_ID_RE.match(str(job_id)):
+                continue
+            cls = JOB_TYPES.get(rec.get('type', 'direct'))
+            if cls is None:
+                continue
+            job = cls(job_id, str(rec.get('url', '')))
+            job.load_record(rec)
+            if job.status in ACTIVE_STATUSES:
+                if job.type == 'magnet' and not job.torrent_id and not job.url.startswith('magnet:?'):
+                    job.fail('Cannot resume this torrent')
+                else:
+                    job.status = 'pending'
+                    to_resume.append(job)
+            with jobs_lock:
+                jobs[job_id] = job
+        except Exception as exc:
+            print(f'Skipping broken index entry {job_id!r}: {exc}')
 
-    with download_lock:
-        manager = YouTubeDownloadManager(url, download_id)
-        downloads[download_id] = {
-            'id': download_id,
-            'url': url,
-            'filename': manager.filename,
-            'status': manager.status,
-            'progress': manager.progress,
-            'start_time': manager.start_time.isoformat(),
-            'manager': manager,
-            'type': 'youtube'
-        }
-
-    # Log YouTube download start
-    additional_data = {
-        'platform': 'youtube',
-        'parsed_domain': urlparse(url).netloc
-    }
-    log_download_start('youtube', url, download_id, client_ip, additional_data)
-
-    save_downloads_index()  # Save new download
-
-    # Start processing in background thread
-    thread = threading.Thread(target=manager.download_youtube)
-    thread.daemon = True
-    thread.start()
-
-    return download_id
-
-
-def start_magnet_download(magnet_link):
-    """Start processing a magnet link through Real-Debrid"""
-    if not REAL_DEBRID_API_KEY:
-        raise Exception("Real-Debrid API key not configured")
-
-    download_id = hashlib.md5(f"{magnet_link}{time.time()}".encode()).hexdigest()[:12]
-    client_ip = get_client_ip()
-
-    with download_lock:
-        manager = MagnetDownloadManager(magnet_link, download_id)
-        downloads[download_id] = {
-            'id': download_id,
-            'url': magnet_link,
-            'filename': manager.filename,
-            'status': manager.status,
-            'progress': manager.progress,
-            'start_time': manager.start_time.isoformat(),
-            'manager': manager,
-            'type': 'magnet'
-        }
-
-    # Log magnet download start
-    additional_data = {
-        'service': 'real-debrid',
-        'hash': manager.rd_manager._extract_hash_from_magnet(magnet_link)
-    }
-    log_download_start('magnet', magnet_link, download_id, client_ip, additional_data)
-
-    save_downloads_index()  # Save new download
-
-    # Start processing in background thread
-    thread = threading.Thread(target=manager.process_magnet)
-    thread.daemon = True
-    thread.start()
-
-    return download_id
+    print(f'Loaded {len(saved)} downloads from index, resuming {len(to_resume)}')
+    for job in to_resume:
+        job.start()
 
 
-@app.route('/')
+# --------------------------------------------------------------------------- #
+# Tool availability (cached)
+# --------------------------------------------------------------------------- #
+_tool_cache = {'checked': 0.0, 'ytdlp': False, 'js': False}
+
+
+def _refresh_tools() -> None:
+    if time.monotonic() - _tool_cache['checked'] < 300 and _tool_cache['checked']:
+        return
+    ok = False
+    if shutil.which('yt-dlp'):
+        try:
+            ok = subprocess.run(['yt-dlp', '--version'], capture_output=True, timeout=15,
+                                env=subprocess_env()).returncode == 0
+        except (subprocess.TimeoutExpired, OSError):
+            ok = False
+    _tool_cache.update(checked=time.monotonic(), ytdlp=ok, js=bool(shutil.which('deno')))
+
+
+def ytdlp_available() -> bool:
+    _refresh_tools()
+    return _tool_cache['ytdlp']
+
+
+def js_runtime_available() -> bool:
+    _refresh_tools()
+    return _tool_cache['js']
+
+
+# --------------------------------------------------------------------------- #
+# Flask app
+# --------------------------------------------------------------------------- #
+app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 64 * 1024
+if TRUST_PROXY_COUNT:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=TRUST_PROXY_COUNT, x_proto=TRUST_PROXY_COUNT)
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+       "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+
+
+def api_error(message: str, code: int, **headers):
+    resp = jsonify({'error': message})
+    resp.status_code = code
+    resp.headers.update(headers)
+    return resp
+
+
+def _host_allowed() -> bool:
+    if '*' in ALLOWED_HOSTS:
+        return True
+    try:
+        host = (urlsplit('//' + request.host).hostname or '').lower()
+    except ValueError:
+        return False
+    return host in ALLOWED_HOSTS
+
+
+def _auth_ok() -> bool:
+    if not ACCESS_PASSWORD:
+        return True
+    header = request.headers.get('Authorization', '')
+    if not header.lower().startswith('basic '):
+        return False
+    try:
+        user, _, password = b64decode(header[6:].strip()).decode('utf-8').partition(':')
+    except Exception:
+        return False
+    user_ok = hmac.compare_digest(user.encode(), ACCESS_USERNAME.encode())
+    pass_ok = hmac.compare_digest(password.encode(), ACCESS_PASSWORD.encode())
+    return user_ok and pass_ok
+
+
+def _origin_ok() -> bool:
+    origin = request.headers.get('Origin')
+    if not origin:
+        return True    # non-browser clients; browsers always send Origin on these requests
+    try:
+        return urlsplit(origin).netloc.lower() == request.host.lower()
+    except ValueError:
+        return False
+
+
+@app.before_request
+def security_checks():
+    if not _host_allowed():
+        return api_error('Invalid host header. Add this host name to ALLOWED_HOSTS.', 400)
+    if request.endpoint == 'healthz':
+        return None
+    if not _auth_ok():
+        return api_error('Authentication required', 401,
+                         **{'WWW-Authenticate': 'Basic realm="File Downloader", charset="UTF-8"'})
+    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        if not _origin_ok():
+            return api_error('Cross-origin request blocked', 403)
+        if request.method == 'POST' and not request.is_json:
+            return api_error('Content-Type must be application/json', 415)
+    return None
+
+
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault('Content-Security-Policy', CSP)
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['X-Frame-Options'] = 'DENY'
+    resp.headers['Referrer-Policy'] = 'no-referrer'
+    resp.headers['Cross-Origin-Opener-Policy'] = 'same-origin'
+    resp.headers['Cross-Origin-Resource-Policy'] = 'same-origin'
+    if resp.mimetype == 'application/json':
+        resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.errorhandler(HTTPException)
+def handle_http_error(exc: HTTPException):
+    return api_error(exc.description if exc.code and exc.code < 500 else 'Internal server error', exc.code or 500)
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(exc: Exception):
+    traceback.print_exc()
+    return api_error('Internal server error', 500)
+
+
+def json_field(name: str) -> str:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return ''
+    value = data.get(name)
+    return value.strip() if isinstance(value, str) else ''
+
+
+def get_job(job_id: str):
+    if not JOB_ID_RE.match(job_id or ''):
+        return None
+    with jobs_lock:
+        return jobs.get(job_id)
+
+
+def register_job(job: Job, extra=None):
+    with jobs_lock:
+        active = sum(1 for j in jobs.values() if j.status in ACTIVE_STATUSES)
+        if active >= MAX_ACTIVE_JOBS:
+            raise TooBusy()
+        jobs[job.id] = job
+    log_job_start(job, request.remote_addr or '', request.headers.get('User-Agent', ''), extra)
+    save_index()
+    job.start()
+    return jsonify({'success': True, 'download_id': job.id})
+
+
+@app.get('/')
 def index():
     return render_template('index.html')
 
 
-@app.route('/api/status')
+@app.get('/healthz')
+def healthz():
+    return jsonify({'ok': True})
+
+
+@app.get('/api/status')
 def api_status():
-    """Check if Real-Debrid API and yt-dlp are configured"""
     return jsonify({
         'real_debrid_configured': bool(REAL_DEBRID_API_KEY),
-        'yt_dlp_available': check_yt_dlp_installed()
+        'yt_dlp_available': ytdlp_available(),
+        'js_runtime_available': js_runtime_available(),
     })
 
 
-@app.route('/download', methods=['POST'])
+@app.post('/download')
 def download_url():
-    data = request.get_json()
-    url = data.get('url', '').strip()
-
+    url = json_field('url')
     if not url:
-        return jsonify({'error': 'URL is required'}), 400
-
-    # Basic URL validation
-    if not url.startswith(('http://', 'https://')):
-        return jsonify({'error': 'Invalid URL. Must start with http:// or https://'}), 400
-
+        return api_error('URL is required', 400)
     try:
-        download_id = start_download(url)
-        return jsonify({'success': True, 'download_id': download_id})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        parts = validate_http_url(url)
+    except ValueError as exc:
+        return api_error(str(exc), 400)
+
+    host = parts.hostname.lower()
+    try:
+        if host in YTDLP_HOSTS:
+            if not ytdlp_available():
+                return api_error('yt-dlp is not installed on the server', 503)
+            return register_job(YouTubeJob(new_job_id(), url), {'platform': 'yt-dlp', 'domain': host})
+        # Fail fast with a clear message; the real check happens at connect time.
+        resolve_destination(host, parts.port or (443 if parts.scheme.lower() == 'https' else 80))
+        return register_job(DirectJob(new_job_id(), url), {'domain': host})
+    except BlockedDestinationError as exc:
+        return api_error(str(exc), 400)
+    except (socket.gaierror, UnicodeError):
+        return api_error(f'Could not resolve host {host}', 400)
+    except TooBusy:
+        return api_error('Too many active downloads, please try again later', 429)
 
 
-@app.route('/magnet', methods=['POST'])
+@app.post('/magnet')
 def download_magnet():
-    data = request.get_json()
-    magnet_link = data.get('magnet', '').strip()
-
-    if not magnet_link:
-        return jsonify({'error': 'Magnet link is required'}), 400
-
-    # Basic magnet link validation
-    if not magnet_link.startswith('magnet:?'):
-        return jsonify({'error': 'Invalid magnet link'}), 400
-
+    magnet = json_field('magnet')
+    if not magnet:
+        return api_error('Magnet link is required', 400)
+    if (not magnet.startswith('magnet:?') or len(magnet) > MAX_MAGNET_LENGTH
+            or any(ord(ch) < 32 for ch in magnet) or not extract_btih(magnet)):
+        return api_error('Invalid magnet link', 400)
     if not REAL_DEBRID_API_KEY:
-        return jsonify({'error': 'Real-Debrid API key not configured'}), 500
-
+        return api_error('Real-Debrid API key not configured', 503)
     try:
-        download_id = start_magnet_download(magnet_link)
-        return jsonify({'success': True, 'download_id': download_id})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return register_job(MagnetJob(new_job_id(), magnet),
+                            {'service': 'real-debrid', 'hash': extract_btih(magnet)})
+    except TooBusy:
+        return api_error('Too many active downloads, please try again later', 429)
 
 
-@app.route('/rd-links/<download_id>')
-def get_rd_links(download_id):
-    """Get Real-Debrid download links for a processed magnet"""
-    with download_lock:
-        if download_id not in downloads:
-            return jsonify({'error': 'Download not found'}), 404
-
-        download_info = downloads[download_id]
-        if download_info.get('type') != 'magnet':
-            return jsonify({'error': 'Not a magnet download'}), 400
-
-        manager = download_info['manager']
-        if manager.status != 'ready':
-            return jsonify({'error': 'Magnet not ready yet'}), 400
-
-        return jsonify({
-            'filename': manager.filename,
-            'links': manager.download_links
-        })
-
-
-@app.route('/youtube-files/<download_id>')
-def get_youtube_files(download_id):
-    """Get YouTube download files for a completed download"""
-    with download_lock:
-        if download_id not in downloads:
-            return jsonify({'error': 'Download not found'}), 404
-
-        download_info = downloads[download_id]
-        if download_info.get('type') != 'youtube':
-            return jsonify({'error': 'Not a YouTube download'}), 400
-
-        manager = download_info['manager']
-        if manager.status != 'completed':
-            return jsonify({'error': 'YouTube download not completed yet'}), 400
-
-        return jsonify({
-            'video_title': manager.video_title,
-            'video_duration': manager.video_duration,
-            'files': manager.youtube_files
-        })
-
-
-@app.route('/status')
+@app.get('/status')
 def get_status():
-    with download_lock:
-        status_data = {}
-        for download_id, info in downloads.items():
-            manager = info['manager']
-            data = {
-                'id': download_id,
-                'filename': info['filename'],
-                'status': manager.status,
-                'progress': manager.progress,
-                'error': manager.error,
-                'start_time': info['start_time'],
-                'type': info.get('type', 'direct')
-            }
-
-            # Add Real-Debrid specific info for magnets
-            if info.get('type') == 'magnet' and hasattr(manager, 'download_links'):
-                data['download_links'] = manager.download_links
-                data['files_count'] = len(manager.download_links)
-
-            # Add YouTube specific info
-            if info.get('type') == 'youtube' and hasattr(manager, 'youtube_files'):
-                data['youtube_files'] = manager.youtube_files
-                data['video_title'] = getattr(manager, 'video_title', '')
-                data['video_duration'] = getattr(manager, 'video_duration', '')
-
-            status_data[download_id] = data
-    return jsonify({'downloads': status_data})
+    with jobs_lock:
+        data = {job_id: job.public() for job_id, job in jobs.items()}
+    return jsonify({'downloads': data})
 
 
-@app.route('/download/<download_id>')
-def download_file(download_id):
-    with download_lock:
-        if download_id not in downloads:
-            return jsonify({'error': 'Download not found'}), 404
-
-        manager = downloads[download_id]['manager']
-        if manager.status != 'completed':
-            return jsonify({'error': 'Download not completed'}), 400
-
-        if not os.path.exists(manager.filepath):
-            return jsonify({'error': 'File not found'}), 404
-
-    return send_file(manager.filepath, as_attachment=True, download_name=manager.filename)
+@app.get('/rd-links/<job_id>')
+def get_rd_links(job_id):
+    job = get_job(job_id)
+    if job is None:
+        return api_error('Download not found', 404)
+    if job.type != 'magnet':
+        return api_error('Not a magnet download', 400)
+    if job.status != 'ready':
+        return api_error('Magnet not ready yet', 400)
+    return jsonify({'filename': job.filename, 'links': job.download_links})
 
 
-@app.route('/download-youtube/<download_id>/<file_type>')
-def download_youtube_file(download_id, file_type):
-    """Download specific YouTube file (mp3 or mp4)"""
-    with download_lock:
-        if download_id not in downloads:
-            return jsonify({'error': 'Download not found'}), 404
-
-        download_info = downloads[download_id]
-        if download_info.get('type') != 'youtube':
-            return jsonify({'error': 'Not a YouTube download'}), 400
-
-        manager = download_info['manager']
-        if manager.status != 'completed':
-            return jsonify({'error': 'YouTube download not completed'}), 400
-
-        # Find the requested file type
-        target_file = None
-        for file_info in manager.youtube_files:
-            if file_type == 'mp3' and file_info['type'] == 'audio':
-                target_file = file_info
-                break
-            elif file_type == 'mp4' and file_info['type'] == 'video':
-                target_file = file_info
-                break
-
-        if not target_file:
-            return jsonify({'error': f'{file_type.upper()} file not found'}), 404
-
-        if not os.path.exists(target_file['filepath']):
-            return jsonify({'error': 'File not found on disk'}), 404
-
-    return send_file(target_file['filepath'], as_attachment=True, download_name=target_file['filename'])
+@app.get('/youtube-files/<job_id>')
+def get_youtube_files(job_id):
+    job = get_job(job_id)
+    if job is None:
+        return api_error('Download not found', 404)
+    if job.type != 'youtube':
+        return api_error('Not a YouTube download', 400)
+    if job.status != 'completed':
+        return api_error('YouTube download not completed yet', 400)
+    data = job.public()
+    return jsonify({'video_title': data['video_title'], 'video_duration': data['video_duration'],
+                    'files': data['youtube_files']})
 
 
-@app.route('/delete/<download_id>', methods=['DELETE'])
-def delete_file(download_id):
-    with download_lock:
-        if download_id not in downloads:
-            return jsonify({'error': 'Download not found'}), 404
+def serve_file(path: str, download_name: str):
+    if not path or not is_within(path) or not os.path.isfile(path):
+        return api_error('File not found', 404)
+    return send_file(os.path.realpath(path), as_attachment=True,
+                     download_name=download_name, conditional=True, max_age=0)
 
-        manager = downloads[download_id]['manager']
 
-        # Delete files based on download type
-        if downloads[download_id].get('type') == 'youtube':
-            # Delete all YouTube files
-            for file_info in getattr(manager, 'youtube_files', []):
-                if os.path.exists(file_info['filepath']):
-                    try:
-                        os.remove(file_info['filepath'])
-                    except Exception as e:
-                        print(f"Failed to delete YouTube file {file_info['filepath']}: {e}")
-        else:
-            # Delete regular file if it exists
-            if manager.filepath is not None:
-                if os.path.exists(manager.filepath):
-                    try:
-                        os.remove(manager.filepath)
-                    except Exception as e:
-                        return jsonify({'error': f'Failed to delete file: {str(e)}'}), 500
+@app.get('/download/<job_id>')
+def download_file(job_id):
+    job = get_job(job_id)
+    if job is None or job.type != 'direct':
+        return api_error('Download not found', 404)
+    if job.status != 'completed':
+        return api_error('Download not completed', 400)
+    return serve_file(job.filepath, job.filename)
 
-        # Remove from downloads dict
-        del downloads[download_id]
 
-    save_downloads_index()  # Save deletion
+@app.get('/download-youtube/<job_id>/<selector>')
+def download_youtube_file(job_id, selector):
+    job = get_job(job_id)
+    if job is None or job.type != 'youtube':
+        return api_error('Download not found', 404)
+    if job.status != 'completed':
+        return api_error('YouTube download not completed', 400)
+    files = list(job.youtube_files)
+    target = None
+    if selector.isdigit() and int(selector) < len(files):
+        target = files[int(selector)]
+    elif selector in ('mp3', 'mp4'):      # backwards compatible URLs
+        wanted = 'audio' if selector == 'mp3' else 'video'
+        target = next((f for f in files if f['type'] == wanted), None)
+    if target is None:
+        return api_error('File not found', 404)
+    return serve_file(target['filepath'], target['filename'])
+
+
+@app.delete('/delete/<job_id>')
+def delete_job(job_id):
+    if not JOB_ID_RE.match(job_id or ''):
+        return api_error('Download not found', 404)
+    with jobs_lock:
+        job = jobs.pop(job_id, None)
+    if job is None:
+        return api_error('Download not found', 404)
+    job.cancel_event.set()
+    job.abort()
+    job.delete_files()
+    save_index()
     return jsonify({'success': True})
 
 
-@app.route('/torrents/active')
+@app.get('/torrents/active')
 def get_active_torrents():
-    """Get list of active torrents from Real-Debrid"""
     if not REAL_DEBRID_API_KEY:
-        return jsonify({'error': 'Real-Debrid API key not configured'}), 500
-
+        return api_error('Real-Debrid API key not configured', 503)
     try:
-        rd_manager = RealDebridManager(REAL_DEBRID_API_KEY)
-        response = requests.get(
-            f'{REAL_DEBRID_BASE_URL}/torrents',
-            headers=rd_manager.headers,
-            params={'limit': 100}
-        )
-        response.raise_for_status()
-        torrents = response.json()
-
-        # Filter and format active torrents
-        active_torrents = []
-        for torrent in torrents:
-            if torrent['status'] in ['downloading', 'queued', 'waiting_files_selection']:
-                active_torrents.append({
-                    'id': torrent['id'],
-                    'filename': torrent.get('filename', 'Unknown'),
-                    'status': torrent['status'],
-                    'progress': torrent.get('progress', 0),
-                    'seeders': torrent.get('seeders', 0),
-                    'size': torrent.get('bytes', 0),
-                    'added': torrent.get('added', '')
-                })
-
-        return jsonify({'torrents': active_torrents})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
-
-
-@app.route('/resume/<torrent_id>', methods=['POST'])
-def resume_torrent_monitoring(torrent_id):
-    """Resume monitoring an existing Real-Debrid torrent"""
-    if not REAL_DEBRID_API_KEY:
-        return jsonify({'error': 'Real-Debrid API key not configured'}), 500
-
-    try:
-        # Create a new download entry for this torrent
-        download_id = hashlib.md5(f"resume_{torrent_id}_{time.time()}".encode()).hexdigest()[:12]
-        client_ip = get_client_ip()
-
-        with download_lock:
-            # Create a special manager that resumes monitoring
-            manager = MagnetDownloadManager(f"resumed_torrent_{torrent_id}", download_id)
-            manager.torrent_id = torrent_id  # Set the existing torrent ID
-
-            downloads[download_id] = {
-                'id': download_id,
-                'url': f"Real-Debrid Torrent: {torrent_id}",
-                'filename': f"torrent_{torrent_id}",
-                'status': 'processing',
-                'progress': 0,
-                'start_time': datetime.now().isoformat(),
-                'manager': manager,
-                'type': 'magnet'
-            }
-
-        # Log resumed torrent
-        additional_data = {
-            'service': 'real-debrid',
-            'torrent_id': torrent_id,
-            'resumed': True
+        torrents = RealDebridClient(REAL_DEBRID_API_KEY).list_torrents()
+    except requests.HTTPError as exc:
+        return api_error(f'Real-Debrid error: {rd_error_text(exc)}', 502)
+    except requests.RequestException:
+        return api_error('Could not reach Real-Debrid', 502)
+    active = [
+        {
+            'id': t.get('id'), 'filename': t.get('filename', 'Unknown'), 'status': t.get('status'),
+            'progress': t.get('progress', 0), 'seeders': t.get('seeders', 0),
+            'size': t.get('bytes', 0), 'added': t.get('added', ''),
         }
-        log_download_start('magnet_resume', f"torrent:{torrent_id}", download_id, client_ip, additional_data)
+        for t in torrents if isinstance(t, dict)
+        and t.get('status') in ('downloading', 'queued', 'waiting_files_selection')
+    ]
+    return jsonify({'torrents': active})
 
-        save_downloads_index()  # Save resumed download
 
-        # Start monitoring in background thread
-        thread = threading.Thread(target=manager.process_magnet)
-        thread.daemon = True
-        thread.start()
+@app.post('/resume/<torrent_id>')
+def resume_torrent_monitoring(torrent_id):
+    if not REAL_DEBRID_API_KEY:
+        return api_error('Real-Debrid API key not configured', 503)
+    if not TORRENT_ID_RE.match(torrent_id or ''):
+        return api_error('Invalid torrent id', 400)
+    job = MagnetJob(new_job_id(), f'Real-Debrid torrent {torrent_id}', torrent_id=torrent_id)
+    job.filename = f'torrent_{torrent_id}'
+    try:
+        return register_job(job, {'service': 'real-debrid', 'torrent_id': torrent_id, 'resumed': True})
+    except TooBusy:
+        return api_error('Too many active downloads, please try again later', 429)
 
-        return jsonify({'success': True, 'download_id': download_id})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
 
+# --------------------------------------------------------------------------- #
+# Startup (runs on import so it also works under gunicorn)
+# --------------------------------------------------------------------------- #
+_initialised = False
+_init_lock = threading.Lock()
+
+
+def init_app_state() -> None:
+    global _initialised
+    with _init_lock:
+        if _initialised:
+            return
+        _initialised = True
+        os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
+        load_index()
+        print('yt-dlp available' if ytdlp_available() else 'yt-dlp not found - YouTube downloads disabled')
+        if ytdlp_available() and not js_runtime_available():
+            print('WARNING: deno not found - yt-dlp YouTube support will be limited')
+        if not ACCESS_PASSWORD:
+            print('NOTE: ACCESS_PASSWORD is not set - anyone who can reach this app can use it')
+
+
+init_app_state()
 
 if __name__ == '__main__':
-    # Load existing downloads on startup
-    print("Loading downloads index...")
-    load_downloads_index()
-
-    # Check if yt-dlp is available
-    if check_yt_dlp_installed():
-        print("yt-dlp is available - YouTube downloads enabled")
-    else:
-        print("yt-dlp not found - YouTube downloads will be disabled")
-        print("To enable YouTube downloads, install yt-dlp with: pip install yt-dlp")
-
-    # Initialize log file with header if it doesn't exist
-    if not os.path.exists(LOG_FILE):
-        print(f"Creating log file: {LOG_FILE}")
-        with open(LOG_FILE, 'w', newline='', encoding='utf-8') as csvfile:
-            fieldnames = ['timestamp', 'ip', 'type', 'url', 'download_id', 'filename', 'user_agent', 'additional_data']
-            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-            writer.writeheader()
-    else:
-        print(f"Log file exists: {LOG_FILE}")
-
-    # For production on Debian, you might want to use gunicorn instead
-    # Example: gunicorn -w 4 -b 0.0.0.0:8000 app:app
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    # Local development only. In Docker the app is served by gunicorn.
+    # Never enable debug=True on a reachable interface: the Werkzeug debugger
+    # gives anyone who can open it a Python shell.
+    app.run(host=os.getenv('HOST', '127.0.0.1'), port=_env_int('PORT', 5000, 1),
+            debug=False, threaded=True)

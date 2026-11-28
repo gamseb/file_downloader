@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Fake yt-dlp for tests: emulates the output lines the app parses."""
+import os, sys, json, time
+args = sys.argv[1:]
+if '--version' in args:
+    print('2026.08.19'); sys.exit(0)
+log = os.environ.get('FAKE_YTDLP_LOG')
+if log:
+    with open(log, 'a') as f: f.write(json.dumps(args) + '\n')
+out_dir = args[args.index('-P') + 1]
+url = args[args.index('--') + 1]
+if 'fail' in url:
+    print('ERROR: [youtube] xyz: Video unavailable', file=sys.stderr); sys.exit(1)
+audio = '-x' in args
+if 'slow' in url:
+    for i in range(300):
+        print(f'[dlprogress]{i}/1000/NA', flush=True); time.sleep(0.1)
+for i in range(0, 101, 25):
+    print(f'[dlprogress]{i*1000}/NA/100000', flush=True)
+ext = 'mp3' if audio else 'mp4'
+name = 'Test <b>Title [abc123]'
+with open(os.path.join(out_dir, f'{name}.{ext}'), 'wb') as f: f.write(b'x' * 1234)
+# leftover intermediate files that must be ignored
+open(os.path.join(out_dir, f'{name}.f137.mp4'), 'wb').close()
+open(os.path.join(out_dir, f'{name}.part'), 'wb').close()
+print('[dltitle]Test <b>Title</b>'); print('[dlduration]3:21')

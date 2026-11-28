@@ -1,31 +1,35 @@
 services:
   downloader:
-    build: .
-    ports:
-      - "127.0.0.1:5000:5000"
-    volumes:
-      # Mount downloads directory to persist files
-      - ./downloads:/app/downloads
-      # Mount .env file if it exists
-      - ./.env:/app/.env:ro
-      # Mount tmpfs for cache (non-persistent, in-memory)
-      - /app/.cache
-    environment:
-      # You can also set environment variables directly here
-      # REAL_DEBRID_API_KEY: your_api_key_here
-      - FLASK_ENV=production
-      - XDG_CACHE_HOME=/app/.cache
-      - HOME=/app
-    restart: unless-stopped
-    # Optional: set container name
+    build:
+      context: .
+      args:
+        APP_UID: ${APP_UID:-1000}
+        APP_GID: ${APP_GID:-1000}
     container_name: file_downloader
-    # Optional: limit resources
+    restart: unless-stopped
+    ports:
+      # Only reachable from this machine. Put a reverse proxy with HTTPS in
+      # front of it (and set ACCESS_PASSWORD / ALLOWED_HOSTS) to expose it.
+      - "127.0.0.1:5000:5000"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      # Create it first (mkdir downloads) so it is owned by your user, not root
+      - ./downloads:/app/downloads
+    tmpfs:
+      - /app/.cache:size=256m,mode=1777
+      - /tmp:size=256m,mode=1777
+    # Hardening
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: 1G
         reservations:
           memory: 256M
-    tmpfs:
-      # Create in-memory filesystem for cache (non-persistent)
-      - /app/.cache:size=100M

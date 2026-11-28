@@ -1,0 +1,142 @@
+body {
+    font-family: Arial, sans-serif;
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 20px;
+    background-color: #f5f5f5;
+}
+.container {
+    background-color: white;
+    padding: 30px;
+    border-radius: 8px;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+}
+h1 { color: #333; margin-bottom: 30px; }
+[hidden] { display: none !important; }
+
+.input-section { margin-bottom: 30px; }
+.input-group { display: flex; gap: 10px; margin-bottom: 15px; }
+input[type="text"] {
+    flex: 1;
+    min-width: 0;
+    padding: 10px;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    font-size: 16px;
+}
+button, .btn {
+    padding: 10px 20px;
+    border: none;
+    border-radius: 4px;
+    font-size: 16px;
+    cursor: pointer;
+    transition: background-color 0.3s;
+    text-decoration: none;
+    display: inline-block;
+    white-space: nowrap;
+}
+button:disabled { opacity: 0.6; cursor: default; }
+.btn-primary { background-color: #007bff; color: white; }
+.btn-primary:hover { background-color: #0056b3; }
+.btn-success { background-color: #28a745; color: white; }
+.btn-success:hover { background-color: #218838; }
+.btn-danger { background-color: #dc3545; color: white; }
+.btn-danger:hover { background-color: #c82333; }
+.btn-rd { background-color: #00a94f; color: white; }
+.btn-rd:hover { background-color: #00893f; }
+.btn-small { font-size: 13px; padding: 6px 12px; }
+
+.separator { text-align: center; margin: 20px 0; color: #666; position: relative; }
+.separator::before, .separator::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    width: 45%;
+    height: 1px;
+    background-color: #ddd;
+}
+.separator::before { left: 0; }
+.separator::after { right: 0; }
+
+.file-list { margin-top: 20px; }
+.file-item {
+    background-color: #f8f9fa;
+    border: 1px solid #dee2e6;
+    border-radius: 4px;
+    padding: 15px;
+    margin-bottom: 10px;
+}
+.file-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.file-info { flex: 1; min-width: 0; }
+.file-name { font-weight: bold; margin-bottom: 5px; overflow-wrap: anywhere; }
+.file-status { font-size: 14px; color: #666; overflow-wrap: anywhere; }
+.file-actions { display: flex; gap: 10px; }
+
+progress {
+    width: 100%;
+    height: 14px;
+    margin-top: 6px;
+    accent-color: #007bff;
+}
+
+.status-downloading, .status-processing, .status-queued, .status-pending { color: #007bff; }
+.status-completed, .status-ready { color: #28a745; }
+.status-failed, .status-cancelled { color: #dc3545; }
+
+.empty-state { text-align: center; color: #666; padding: 40px; }
+
+.badge {
+    display: inline-block;
+    padding: 3px 8px;
+    border-radius: 3px;
+    font-size: 12px;
+    font-weight: bold;
+    margin-left: 10px;
+    color: white;
+    background-color: #6c757d;
+    vertical-align: middle;
+}
+.badge-magnet { background-color: #00a94f; }
+.badge-direct { background-color: #007bff; }
+.badge-youtube { background-color: #e00000; }
+
+.sub-list {
+    margin-top: 10px;
+    padding: 10px;
+    background-color: #f0f0f0;
+    border-radius: 4px;
+}
+.sub-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 0;
+    border-bottom: 1px solid #ddd;
+}
+.sub-item:last-child { border-bottom: none; }
+.sub-name { flex: 1; font-size: 14px; min-width: 0; overflow-wrap: anywhere; }
+.sub-size { font-size: 12px; color: #666; }
+
+.status-info { font-size: 12px; color: #888; margin-top: 3px; font-family: monospace; overflow-wrap: anywhere; }
+.youtube-info { font-size: 12px; color: #666; margin-top: 5px; }
+.hint { font-size: 13px; color: #888; }
+
+.warning-message, .notice {
+    border-radius: 4px;
+    padding: 10px;
+    margin-bottom: 20px;
+}
+.warning-message { background-color: #fff3cd; border: 1px solid #ffeaa7; color: #856404; }
+.notice { background-color: #f8d7da; border: 1px solid #f5c2c7; color: #842029; }
+
+.format-badge {
+    background-color: #6c757d;
+    color: white;
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-size: 10px;
+    margin-left: 5px;
+}
+.format-badge-mp3 { background-color: #28a745; }
+.format-badge-mp4 { background-color: #007bff; }
